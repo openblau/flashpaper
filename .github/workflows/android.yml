@@ -5,10 +5,12 @@ on:
     branches: [master, main]
     paths:
       - "google/**"
+      - ".github/scripts/prepare-android.sh"
       - ".github/workflows/android.yml"
   pull_request:
     paths:
       - "google/**"
+      - ".github/scripts/prepare-android.sh"
       - ".github/workflows/android.yml"
 
 permissions:
@@ -16,7 +18,8 @@ permissions:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, macmini, mobile-android]
     defaults:
       run:
         working-directory: google
@@ -32,6 +35,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+
+      - name: Prepare Android SDK and isolated build directories
+        run: ../.github/scripts/prepare-android.sh
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -67,7 +73,8 @@ jobs:
           path: google/**/build/reports/tests/
 
   push-trigger-tests:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, macmini]
     defaults:
       run:
         working-directory: google/cloud/functions

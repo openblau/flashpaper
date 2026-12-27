@@ -20,6 +20,9 @@ version=$(./scripts/mobile-build.sh version)
 archive="$PWD/.build/verification/$2.xcarchive"
 if [[ $1 == archive || $1 == verify ]]; then
     project=(-project apple/Flashpaper.xcodeproj -scheme Flashpaper -configuration Release -destination generic/platform=iOS)
+    if [[ -n ${RUNNER_TEMP:-} ]]; then
+        project+=(-derivedDataPath "$RUNNER_TEMP/DerivedData")
+    fi
     if [[ $1 == archive ]]; then
         archive="$PWD/.build/testflight/$2.xcarchive"
     else

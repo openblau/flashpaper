@@ -27,7 +27,7 @@ concurrency:
 jobs:
   release:
     if: github.ref_type == 'tag' && !github.event.deleted
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, macmini]
     outputs:
       version: ${{ steps.check.outputs.version }}
       build: ${{ steps.check.outputs.build }}
@@ -50,7 +50,7 @@ jobs:
   ios-test:
     name: iOS tests
     needs: release
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, macmini, mobile-ios]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,6 +58,8 @@ jobs:
           persist-credentials: false
       - name: Check TestFlight signing and upload logic offline
         run: ./apple/scripts/testflight.test.sh
+      - name: Check Xcode and prepare the Metal compiler
+        run: .github/scripts/prepare-xcode.sh
       - name: Restore iOS Firebase client configuration
         env:
           DRIVE_DOWNLOAD_KEY: ${{ secrets.IOS_DRIVE_DOWNLOAD_KEY }}
@@ -69,33 +71,16 @@ jobs:
           : "${DRIVE_DOWNLOAD_KEY:?Missing IOS_DRIVE_DOWNLOAD_KEY}"
           plutil -replace DRIVE_DOWNLOAD_KEY -string "$DRIVE_DOWNLOAD_KEY" "$file"
           test "$(plutil -extract BUNDLE_ID raw "$file")" = com.joeblau.flashpaper
-      - name: Select iPhone Simulator
-        id: sim
-        run: |
-          simulator=$(xcrun simctl list devices available -j | jq -er '
-            [.devices[][] | select(.name | startswith("iPhone"))] | last.udid')
-          echo "simulator=$simulator" >> "$GITHUB_OUTPUT"
-      - name: Build iPhone tests
-        env:
-          SIMULATOR: ${{ steps.sim.outputs.simulator }}
-        run: |
-          xcodebuild build-for-testing -project apple/Flashpaper.xcodeproj -scheme Flashpaper \
-            -destination "platform=iOS Simulator,id=$SIMULATOR" -configuration Debug \
-            -enableCodeCoverage NO COMPILER_INDEX_STORE_ENABLE=NO
-      - name: Run iPhone tests
-        env:
-          SIMULATOR: ${{ steps.sim.outputs.simulator }}
-        run: |
-          xcrun simctl bootstatus "$SIMULATOR" -b
-          xcodebuild test-without-building -project apple/Flashpaper.xcodeproj -scheme Flashpaper \
-            -destination "platform=iOS Simulator,id=$SIMULATOR" -configuration Debug \
-            -enableCodeCoverage NO -parallel-testing-enabled NO \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 180
+      - name: Build and run iPhone tests in the simulator session
+        run: .github/scripts/run-in-gui-session.sh .github/scripts/run-ios-tests.sh
+      - name: Remove Firebase configuration
+        if: always()
+        run: rm -f apple/Flashpaper/SupportingFiles/GoogleService-Info.plist
 
   ios-archive:
     name: iOS archive
     needs: release
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, macmini, mobile-ios]
     timeout-minutes: 30
     outputs:
       artifact: ${{ steps.transfer.outputs.artifact-id }}
@@ -104,6 +89,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check Xcode and prepare the Metal compiler
+        run: .github/scripts/prepare-xcode.sh
       - name: Restore iOS Firebase client configuration
         env:
           DRIVE_DOWNLOAD_KEY: ${{ secrets.IOS_DRIVE_DOWNLOAD_KEY }}
@@ -136,10 +123,15 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+      - name: Remove Firebase configuration and local archive
+        if: always()
+        run: |
+          rm -f apple/Flashpaper/SupportingFiles/GoogleService-Info.plist
+          rm -rf .build/verification
 
   android:
     needs: release
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, macmini, mobile-android]
     timeout-minutes: 30
     outputs:
       artifact: ${{ steps.transfer.outputs.artifact-id }}
@@ -155,6 +147,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - name: Prepare Android SDK and isolated build directories
+        run: ../.github/scripts/prepare-android.sh
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           cache-read-only: true
@@ -167,7 +161,7 @@ jobs:
           FIREBASE_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           : "${FIREBASE_JSON:?Missing ANDROID_GOOGLE_SERVICES_JSON_BASE64}"
-          printf '%s' "$FIREBASE_JSON" | base64 --decode > app/google-services.json
+          printf '%s' "$FIREBASE_JSON" | base64 -D > app/google-services.json
           jq -e 'any(.client[]; .client_info.android_client_info.package_name == "com.joeblau.flashpaper")' app/google-services.json
       - name: Test notification delivery code
         working-directory: google/cloud/functions
@@ -201,7 +195,7 @@ jobs:
           BUNDLE: flashpaper-${{ needs.release.outputs.version }}-${{ needs.release.outputs.build }}.aab
         run: |
           bundle="$GITHUB_WORKSPACE/.build/play/$BUNDLE"
-          echo "sha256=$(sha256sum "$bundle" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 "$bundle" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           ../scripts/mobile-artifact.sh encrypt "$bundle" "$RUNNER_TEMP/bundle.aab.gpg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: transfer
@@ -212,12 +206,17 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+      - name: Remove Firebase configuration and local Android outputs
+        if: always()
+        run: |
+          rm -f app/google-services.json
+          rm -rf app/build .gradle ../.build/play
 
   testflight:
     name: Upload to TestFlight
     needs: [release, ios-test, ios-archive]
     if: needs.release.outputs.testflight == 'true'
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, macmini, mobile-ios]
     timeout-minutes: 30
     environment: testflight
     concurrency: flashpaper-testflight
@@ -247,12 +246,15 @@ jobs:
         run: |
           ./apple/scripts/testflight.sh upload "$GITHUB_REF_NAME"
           echo "Uploaded $GITHUB_REF_NAME to TestFlight. Check App Store Connect for processing." >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove local archive and signed app
+        if: always()
+        run: rm -rf .build/verification .build/testflight
 
   play:
     name: Upload to Google Play
     needs: [release, android]
     if: contains(fromJSON('["sign","draft","release"]'), needs.release.outputs.play)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, macmini, mobile-android]
     timeout-minutes: 15
     environment: google-play
     concurrency: flashpaper-google-play
@@ -284,7 +286,7 @@ jobs:
         run: |
           mkdir -p .build/play
           ./scripts/mobile-artifact.sh decrypt "$RUNNER_TEMP/play/bundle.aab.gpg" "$BUNDLE.aab"
-          printf '%s  %s\n' "$SHA256" "$BUNDLE.aab" | sha256sum --check -
+          printf '%s  %s\n' "$SHA256" "$BUNDLE.aab" | shasum -a 256 -c -
       - name: Sign and verify with the Android upload key
         env:
           KEYSTORE_BASE64: ${{ secrets.PLAY_UPLOAD_KEYSTORE_BASE64 }}
@@ -296,7 +298,7 @@ jobs:
           umask 077
           export PLAY_UPLOAD_KEYSTORE="$RUNNER_TEMP/upload.jks"
           trap 'unlink "$PLAY_UPLOAD_KEYSTORE"' EXIT
-          printf '%s' "${KEYSTORE_BASE64:?Missing PLAY_UPLOAD_KEYSTORE_BASE64}" | base64 --decode > "$PLAY_UPLOAD_KEYSTORE"
+          printf '%s' "${KEYSTORE_BASE64:?Missing PLAY_UPLOAD_KEYSTORE_BASE64}" | base64 -D > "$PLAY_UPLOAD_KEYSTORE"
           ./google/scripts/play-release.sh sign "$GITHUB_REF_NAME"
       - name: Encrypt the signed AAB for a manual Play Console upload
         if: needs.release.outputs.play == 'sign'
@@ -329,3 +331,6 @@ jobs:
           MODE: ${{ needs.release.outputs.play }}
           BUILD: ${{ needs.release.outputs.build }}
         run: node google/scripts/publish-play.mjs "$MODE" "$BUILD" "$BUNDLE-signed.aab"
+      - name: Remove local bundles
+        if: always()
+        run: rm -rf .build/play

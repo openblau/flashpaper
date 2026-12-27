@@ -15,6 +15,22 @@ Each deployment restores its own encrypted archive from the same workflow run an
 
 Flashpaper is free on both platforms. Android open testing uses the same release build as production. The upload script checks that the merged manifest contains no Play Billing permission.
 
+## Self-hosted builders
+
+All repository workflows run on the Mini Cluster. Each job requires `self-hosted`, `macOS`, `ARM64` and `macmini`. If no matching runner is free, the job waits. GitHub's separate CodeQL default setup uses the `macmini` label.
+
+| Extra label | Jobs | Runner requirements |
+| --- | --- | --- |
+| `mobile-ios` | iPhone tests, archive, TestFlight and dependency builds | Xcode 27 selected, access to the Metal toolchain download, iPhone simulator runtime, a GUI session for the runner user, jq, GnuPG and GitHub CLI |
+| `mobile-android` | Android builds and Play signing and upload | Homebrew Android command-line tools with SDK licenses, jq and GnuPG |
+| None | Tag validation, Firebase tests and dependency verification | Standard Mac mini toolchain |
+
+The iOS tests create and remove a simulator per job. Android installs SDK platform 36 and build tools 35.0.0 under `RUNNER_TEMP`. Keep the runner user logged in for XCTest.
+
+Flashpaper is public. Keep the repository's Actions approval policy set to **Require approval for all external contributors**. Review workflow edits before approving any fork run. The build jobs skip fork pull requests. To test a reviewed contribution, push it to a branch in this repository.
+
+Older tags keep their original workflow files. Use a new tag containing these workflows for self-hosted releases.
+
 ## Run manually or retry one platform
 
 Choose **Actions → Mobile beta → Run workflow** and select a release tag. The manual defaults run verification only. Select **Upload to TestFlight** for Apple delivery. Choose a Play action independently.
