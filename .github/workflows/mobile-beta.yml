@@ -58,6 +58,8 @@ jobs:
           persist-credentials: false
       - name: Check TestFlight signing and upload logic offline
         run: ./apple/scripts/testflight.test.sh
+      - name: Check Xcode and prepare the Metal compiler
+        run: .github/scripts/prepare-xcode.sh
       - name: Restore iOS Firebase client configuration
         env:
           DRIVE_DOWNLOAD_KEY: ${{ secrets.IOS_DRIVE_DOWNLOAD_KEY }}
@@ -87,6 +89,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check Xcode and prepare the Metal compiler
+        run: .github/scripts/prepare-xcode.sh
       - name: Restore iOS Firebase client configuration
         env:
           DRIVE_DOWNLOAD_KEY: ${{ secrets.IOS_DRIVE_DOWNLOAD_KEY }}
