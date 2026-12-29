@@ -319,15 +319,6 @@ final class InboxNotificationReconciler {
     ) async {
         snapshotRevision += 1
         latestUnreadInboxCount = unreadInboxCount
-        if let route = replacingRemoteRoute, let box = replacingRemoteBox {
-            let delivered = await bridge.deliveredRequests()
-            let matchingRemote = delivered
-                .filter { $0.isPushTrigger && $0.route == route && $0.box == box }
-                .map(\.identifier)
-            if !matchingRemote.isEmpty {
-                bridge.removeDelivered(matchingRemote)
-            }
-        }
 
         let content = UNMutableNotificationContent()
         content.title = title.isEmpty ? "Flashpaper" : title
@@ -350,15 +341,26 @@ final class InboxNotificationReconciler {
             : id
         do {
             try await bridge.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+            // Keep the system alert as a fallback until Notification Center accepts the upgrade.
+            if let route = replacingRemoteRoute, let box = replacingRemoteBox {
+                let delivered = await bridge.deliveredRequests()
+                let matchingRemote = delivered
+                    .filter { $0.isPushTrigger && $0.route == route && $0.box == box && $0.identifier != identifier }
+                    .map(\.identifier)
+                if !matchingRemote.isEmpty {
+                    bridge.removeDelivered(matchingRemote)
+                }
+            }
+
+            // The scene can become active while adding the card or looking up the system alert.
+            let pending = isMedia ? unacknowledgedMediaIDs().contains(id) : ephemeralPeerTapIDs.contains(id)
+            if !pending {
+                bridge.removeDelivered([identifier])
+            }
         } catch {
             AppLogger.userNotification.error("Failed posting peer notification: \(error.localizedDescription, privacy: .public)")
         }
 
-        // The scene can become active while Notification Center is adding the card.
-        let pending = isMedia ? unacknowledgedMediaIDs().contains(id) : ephemeralPeerTapIDs.contains(id)
-        if !pending {
-            bridge.removeDelivered([identifier])
-        }
         // Adding the notification can apply its old badge after a clear has finished.
         await updateBadgeCount()
     }

@@ -222,6 +222,7 @@ final class PeerPush: NSObject, MessagingDelegate {
     private(set) var token: String?
     var hasAPNSToken = false
     private(set) var registration: Task<Void, Never>?
+    private var registrationRequested = false
     private var departureRetry: Task<Void, Never>?
     /// Incremented on every unpair, key reset, or account transition to invalidate stale in-flight registrations (F179).
     private var lifecycleGeneration: UInt64 = 0
@@ -323,6 +324,9 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     func registered(_ value: String) {
         guard !value.isEmpty, token != value else { return }
+        // The server stores one token per route. If a previous token returns, its old
+        // stamp no longer proves that the route still points to it.
+        if token != nil { clearRegistrationStamps() }
         token = value
         guard hasAPNSToken else { return }
         refresh()
@@ -895,9 +899,7 @@ final class PeerPush: NSObject, MessagingDelegate {
             }
         }
         guard !routes.isEmpty else { return }
-        for slot in defaults.dictionaryRepresentation().keys where slot.hasPrefix("peer.registration.") {
-            defaults.removeObject(forKey: slot)
-        }
+        clearRegistrationStamps()
         for (route, owner) in routes {
             stagePendingRevoke(route: route, owner: owner)
         }
@@ -1212,12 +1214,20 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
     }
 
+    private func clearRegistrationStamps() {
+        for slot in defaults.dictionaryRepresentation().keys where slot.hasPrefix("peer.registration.") {
+            defaults.removeObject(forKey: slot)
+        }
+    }
+
     private func stamp(_ token: String, _ channel: PeerChannel) -> String {
         stamp(token, route: channel.incoming)
     }
 
     private func stamp(_ token: String, route: String) -> String {
-        "peer.registration." + Data(SHA256.hash(data: Data((token + route).utf8))).pushBase64
+        // Older builds could revoke a route while leaving a fresh stamp. Re-register
+        // once on upgrade instead of waiting up to a day to repair that route.
+        "peer.registration.v2." + Data(SHA256.hash(data: Data((token + route).utf8))).pushBase64
     }
 
     /// Resumes a registration pass that peerPush paced with HTTP 429. Unregistered routes keep no stamp,
@@ -1246,6 +1256,9 @@ final class PeerPush: NSObject, MessagingDelegate {
             await revokeRoute(channel.incoming, owner: channel.owner)
             return
         }
+        // A token refresh queued another pass while this route was in flight. Leave the
+        // route live and let that pass register the latest token before continuing.
+        if let latest = self.token, latest != token { throw CancellationError() }
         if defaults.object(forKey: Self.pendingRevokePrefix + channel.incoming) != nil {
             removeCredential(for: Self.pendingRevokePrefix + channel.incoming)
         }
@@ -1528,8 +1541,9 @@ final class PeerPush: NSObject, MessagingDelegate {
         clampMembershipClock()
         resolvedMedia?.refresh()
         _ = scheduleDepartureRetry()
-        registration?.cancel()
-        guard let token, let current = identity() else {
+        guard token != nil, identity() != nil else {
+            registration?.cancel()
+            registration = nil
             // Even while signed out or before FCM is ready, drain any durable pending revocations (F097).
             let hasPendingRevokes = defaults.dictionaryRepresentation().keys.contains {
                 $0.hasPrefix(Self.pendingRevokePrefix)
@@ -1543,8 +1557,27 @@ final class PeerPush: NSObject, MessagingDelegate {
             }
             return
         }
+
+        // Revocation applies to the whole route, even if a newer token has registered.
+        // Finish the in-flight write and coalesce refreshes into one pass with the latest token.
+        registrationRequested = true
+        guard registration == nil else { return }
+        registration = Task {
+            while !Task.isCancelled && registrationRequested && rateLimitRetry == nil {
+                registrationRequested = false
+                await registerRoutes()
+            }
+            // Explicit teardown may have already installed a different account's task.
+            if !Task.isCancelled { registration = nil }
+        }
+    }
+
+    private func registerRoutes() async {
+        await accountRetirement?.value
+        guard !Task.isCancelled else { return }
+        await retryPendingRevocations()
+        guard !Task.isCancelled, let token, let current = identity() else { return }
         let legacy = legacyIdentity()
-        let retirement = accountRetirement
         let gen = lifecycleGeneration
         // The identity that owns a route is still active and the peer is still paired under `pairedUnder`.
         // A `nil` peer checks only the identities (phone links). A token change alone is not a reason to
@@ -1559,95 +1592,93 @@ final class PeerPush: NSObject, MessagingDelegate {
             }
             return peer.map { deliveryPeers(owner).contains($0) } ?? true
         }
-        registration = Task {
-            await retirement?.value
-            await retryPendingRevocations()
-            // 1. Register routes for all peers under the active key.
-            for peer in deliveryPeers(current) {
+
+        // 1. Register routes for all peers under the active key.
+        for peer in deliveryPeers(current) {
+            guard !Task.isCancelled, self.lifecycleGeneration == gen, self.token == token,
+                  identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
+            do {
+                try await registerChannel(try PeerChannel(local: current, peer: peer), token: token) {
+                    stillWanted(current, peer, pairedUnder: current)
+                }
+            } catch is CancellationError { return }
+            catch PushError.rejected(429) { return pauseForRateLimit() }
+            catch { log.error("Peer push registration deferred") }
+        }
+
+        // 2. Gracefully keep legacy-key peers reachable while proposing in-band FPK1 rotation.
+        if let legacy {
+            let legacyPeers = deliveryPeers(legacy)
+            for peer in legacyPeers {
                 guard !Task.isCancelled, self.lifecycleGeneration == gen, self.token == token,
                       identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
                 do {
-                    try await registerChannel(try PeerChannel(local: current, peer: peer), token: token) {
-                        stillWanted(current, peer, pairedUnder: current)
+                    let oldChannel = try PeerChannel(local: legacy, peer: peer)
+                    let nextChannel = try PeerChannel(local: current, peer: peer)
+                    try await registerChannel(oldChannel, token: token) {
+                        stillWanted(legacy, peer, pairedUnder: legacy)
+                    }
+                    // Pre-register the incoming v2 route so the peer's FPK2 ack lands immediately.
+                    try await registerChannel(nextChannel, token: token) {
+                        stillWanted(current, peer, pairedUnder: legacy)
+                    }
+                    let sentKey = "peer.rotate.sent." + peer.pushBase64
+                    let now = Date().timeIntervalSince1970
+                    if WallClock.isDue(defaults.double(forKey: sentKey), now: now, interval: 21_600) {
+                        let packet = try PeerKeyRotate.create(oldKey: legacy, newKey: current, peer: peer)
+                        let box = try oldChannel.sealBytes(packet)
+                        try await postSilent(route: oldChannel.destination, box: box)
+                        defaults.set(now, forKey: sentKey)
                     }
                 } catch is CancellationError { return }
                 catch PushError.rejected(429) { return pauseForRateLimit() }
-                catch { log.error("Peer push registration deferred") }
+                catch { log.error("Peer key rotation probe deferred") }
             }
-
-            // 2. Gracefully keep legacy-key peers reachable while proposing in-band FPK1 rotation.
-            if let legacy {
-                let legacyPeers = deliveryPeers(legacy)
-                for peer in legacyPeers {
-                    guard !Task.isCancelled, self.lifecycleGeneration == gen, self.token == token,
-                          identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
-                    do {
-                        let oldChannel = try PeerChannel(local: legacy, peer: peer)
-                        let nextChannel = try PeerChannel(local: current, peer: peer)
-                        try await registerChannel(oldChannel, token: token) {
-                            stillWanted(legacy, peer, pairedUnder: legacy)
-                        }
-                        // Pre-register the incoming v2 route so the peer's FPK2 ack lands immediately.
-                        try await registerChannel(nextChannel, token: token) {
-                            stillWanted(current, peer, pairedUnder: legacy)
-                        }
-                        let sentKey = "peer.rotate.sent." + peer.pushBase64
-                        let now = Date().timeIntervalSince1970
-                        if WallClock.isDue(defaults.double(forKey: sentKey), now: now, interval: 21_600) {
-                            let packet = try PeerKeyRotate.create(oldKey: legacy, newKey: current, peer: peer)
-                            let box = try oldChannel.sealBytes(packet)
-                            try await postSilent(route: oldChannel.destination, box: box)
-                            defaults.set(now, forKey: sentKey)
-                        }
-                    } catch is CancellationError { return }
-                    catch PushError.rejected(429) { return pauseForRateLimit() }
-                    catch { log.error("Peer key rotation probe deferred") }
-                }
-                // Pre-register `(current, oldPeer)` for active dual-rotation aliases so an in-flight FPK2
-                // addressed to `(current, oldPeer)` still lands and converges to `(current, newPeer)` (F021).
-                for alias in legacyPeerAliases(for: legacy) {
-                    guard !Task.isCancelled, self.lifecycleGeneration == gen, self.token == token,
-                          identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
-                    guard legacyPeers.contains(alias.newPeer) else { continue }
-                    do {
-                        let aliasChannel = try PeerChannel(local: current, peer: alias.oldPeer)
-                        try await registerChannel(aliasChannel, token: token) {
-                            stillWanted(current, alias.newPeer, pairedUnder: legacy)
-                        }
-                    } catch is CancellationError { return }
-                    catch PushError.rejected(429) { return pauseForRateLimit() }
-                    catch { log.error("Peer rotation alias registration deferred") }
-                }
+            // Pre-register `(current, oldPeer)` for active dual-rotation aliases so an in-flight FPK2
+            // addressed to `(current, oldPeer)` still lands and converges to `(current, newPeer)` (F021).
+            for alias in legacyPeerAliases(for: legacy) {
+                guard !Task.isCancelled, self.lifecycleGeneration == gen, self.token == token,
+                      identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
+                guard legacyPeers.contains(alias.newPeer) else { continue }
+                do {
+                    let aliasChannel = try PeerChannel(local: current, peer: alias.oldPeer)
+                    try await registerChannel(aliasChannel, token: token) {
+                        stillWanted(current, alias.newPeer, pairedUnder: legacy)
+                    }
+                } catch is CancellationError { return }
+                catch PushError.rejected(429) { return pauseForRateLimit() }
+                catch { log.error("Peer rotation alias registration deferred") }
             }
-            guard !Task.isCancelled, self.lifecycleGeneration == gen, self.token == token,
-                  identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
-            guard await completePendingHandoffs(token: token) else { return pauseForRateLimit() }
+        }
+        guard !Task.isCancelled, self.lifecycleGeneration == gen, self.token == token,
+              identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
+        guard await completePendingHandoffs(token: token) else { return pauseForRateLimit() }
 
-            // 3. Keep unexpired phone links reachable, including after an account-change retirement.
-            let now = Int64(Date().timeIntervalSince1970 * 1000)
-            for key in [current] + (legacy.map { [$0] } ?? []) {
-                let prefix = "peer.invite." + key.publicKey.rawRepresentation.pushBase64 + "."
-                for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
-                    guard !Task.isCancelled, self.lifecycleGeneration == gen, self.token == token,
-                          identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
-                    // Stored links were minted here, so a wall-clock rollback must not skip them (#85 C0136).
-                    guard let stored = storedCredential(for: slot), stored.count >= 2,
-                          let link = try? PhoneGroupLink(stored[0], now: now, ownerMinted: true) else { continue }
-                    let keyStamp = stamp(token, route: link.route)
-                    guard WallClock.isDue(defaults.double(forKey: keyStamp), now: Date().timeIntervalSince1970, interval: 86400) else {
+        // 3. Keep unexpired phone links reachable, including after an account-change retirement.
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        for key in [current] + (legacy.map { [$0] } ?? []) {
+            let prefix = "peer.invite." + key.publicKey.rawRepresentation.pushBase64 + "."
+            for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+                guard !Task.isCancelled, self.lifecycleGeneration == gen, self.token == token,
+                      identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
+                // Stored links were minted here, so a wall-clock rollback must not skip them (#85 C0136).
+                guard let stored = storedCredential(for: slot), stored.count >= 2,
+                      let link = try? PhoneGroupLink(stored[0], now: now, ownerMinted: true) else { continue }
+                let keyStamp = stamp(token, route: link.route)
+                guard WallClock.isDue(defaults.double(forKey: keyStamp), now: Date().timeIntervalSince1970, interval: 86400) else {
+                    continue
+                }
+                do {
+                    try await post(["action": "register", "token": token, "route": link.route, "owner": stored[1]])
+                    guard stillWanted(key, nil, pairedUnder: key), storedCredential(for: slot)?.first == stored[0] else {
+                        await revokeRoute(link.route, owner: stored[1])
                         continue
                     }
-                    do {
-                        try await post(["action": "register", "token": token, "route": link.route, "owner": stored[1]])
-                        guard stillWanted(key, nil, pairedUnder: key), storedCredential(for: slot)?.first == stored[0] else {
-                            await revokeRoute(link.route, owner: stored[1])
-                            continue
-                        }
-                        defaults.set(Date().timeIntervalSince1970, forKey: keyStamp)
-                    } catch is CancellationError { return }
-                    catch PushError.rejected(429) { return pauseForRateLimit() }
-                    catch { log.error("Invite push registration deferred") }
-                }
+                    guard self.token == token else { return }
+                    defaults.set(Date().timeIntervalSince1970, forKey: keyStamp)
+                } catch is CancellationError { return }
+                catch PushError.rejected(429) { return pauseForRateLimit() }
+                catch { log.error("Invite push registration deferred") }
             }
         }
     }

@@ -3269,7 +3269,7 @@ struct PairedReliabilityTests {
         try await Task.sleep(for: .milliseconds(50))
         #expect(signInPush.registration == nil)
         users.send(CKRecord(recordType: "Users"))
-        for _ in 0 ..< 100 where signInPush.registration == nil {
+        for _ in 0 ..< 100 where signInRequests.isEmpty {
             try await Task.sleep(for: .milliseconds(10))
         }
         await signInPush.registration?.value
@@ -3563,6 +3563,53 @@ struct PairedRouteLifecycleTests {
         #expect(registered(channel.incoming) && registered(link.route))
     }
 
+    @Test("An overlapping refresh keeps the live route and registers only the latest token",
+          arguments: [false, true], [false, true])
+    func overlappingRegistration(invite: Bool, rotateToken: Bool) async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = Key()
+        var requests = [[String: String]]()
+        weak var service: PeerPush?
+        let push = PeerPush(defaults: defaults, credentials: PeerCredentialStore(directory: directory), transport: { body in
+            requests.append(body)
+            guard requests.count == 1 else { return }
+            // Trigger a refresh while the first registration is still awaiting its response.
+            if rotateToken {
+                service?.registered("intermediate")
+                service?.registered("replacement")
+            } else {
+                service?.refresh()
+            }
+        }, identity: { local }, token: "original")
+        service = push
+        push.hasAPNSToken = true
+        if invite {
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            let link = try PhoneGroupLink(owner: local.publicKey.rawRepresentation, offer: GroupSignal(
+                action: .invite, group: UUID(), generation: now, title: "Example", sentAt: now / 1000
+            ))
+            try push.saveLink(link, credential: "link-credential", now: now)
+        } else {
+            pair(defaults, local: local, peer: Key().publicKey.rawRepresentation)
+        }
+
+        push.refresh()
+        await push.registration?.value
+        #expect(requests.allSatisfy { $0["action"] == "register" })
+        #expect(Set(requests.compactMap { $0["route"] }).count == 1)
+        #expect(requests.compactMap { $0["token"] } == (rotateToken ? ["original", "replacement"] : ["original"]))
+        #expect(stamps(defaults).count == 1)
+
+        // A subsequent refresh must find a valid stamp for the surviving registration.
+        let completed = requests
+        push.refresh()
+        await push.registration?.value
+        #expect(requests == completed)
+    }
+
     @Test("A failed registration leaves no stamp and is retried by the next refresh")
     func failedRegistrationRetries() async throws {
         let (defaults, suite) = try isolatedDefaults()
@@ -3588,6 +3635,51 @@ struct PairedRouteLifecycleTests {
         #expect(registers == 2)
     }
 
+    @Test("Upgrading repairs a route with a fresh pre-fix stamp exactly once")
+    func repairPreviouslyRevokedRegistration() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        let peer = Key().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        let route = try PeerChannel(local: local, peer: peer).incoming
+        let token = "original"
+        let oldStamp = "peer.registration." + Data(SHA256.hash(data: Data((token + route).utf8))).pushBase64
+        defaults.set(Date().timeIntervalSince1970, forKey: oldStamp)
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { local }, token: token)
+        push.refresh()
+        await push.registration?.value
+        push.refresh()
+        await push.registration?.value
+        #expect(requests.map { $0["action"] } == ["register"])
+        #expect(requests.first?["route"] == route)
+        #expect(requests.first?["token"] == token)
+    }
+
+    @Test("A token that returns during registration replaces the intervening server token")
+    func returningTokenRegistersAgain() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        pair(defaults, local: local, peer: Key().publicKey.rawRepresentation)
+        var tokens = [String]()
+        weak var service: PeerPush?
+        let push = PeerPush(defaults: defaults, transport: { body in
+            let token = try #require(body["token"])
+            tokens.append(token)
+            if token == "temporary" { service?.registered("original") }
+        }, identity: { local }, token: "original")
+        service = push
+        push.hasAPNSToken = true
+        push.refresh()
+        await push.registration?.value
+        push.registered("temporary")
+        await push.registration?.value
+        #expect(tokens == ["original", "temporary", "original"])
+        #expect(stamps(defaults).count == 1)
+    }
+
     @Test("HTTP 429 pauses a registration burst and resumes it without repeating successes")
     func rateLimitedRegistrationResumes() async throws {
         let (defaults, suite) = try isolatedDefaults()
@@ -3596,12 +3688,17 @@ struct PairedRouteLifecycleTests {
         let peers = (0..<4).map { _ in Key().publicKey.rawRepresentation }
         for peer in peers { pair(defaults, local: local, peer: peer) }
         var outcomes = [(route: String, status: Int)]()
+        weak var service: PeerPush?
         let push = PeerPush(defaults: defaults, transport: { body in
             guard body["action"] == "register", let route = body["route"] else { return }
             let status = outcomes.count == 1 ? 429 : 204
             outcomes.append((route, status))
-            if status != 204 { throw PushError.rejected(status) }
+            if status != 204 {
+                service?.refresh() // A queued refresh must respect the same pause.
+                throw PushError.rejected(status)
+            }
         }, identity: { local }, token: "synthetic-fcm")
+        service = push
         push.rateLimitPause = .milliseconds(100)
         push.refresh()
         await push.registration?.value

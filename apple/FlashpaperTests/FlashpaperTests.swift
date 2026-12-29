@@ -754,6 +754,47 @@ struct CloudKitIdentityTransitionTests {
         #expect(defaults.object(forKey: cacheKey) == nil)
     }
 
+    nonisolated enum SubscriptionFailure: CaseIterable { case lookup, save, verification }
+
+    @Test(arguments: [CKDatabase.Scope.private, .shared], SubscriptionFailure.allCases)
+    func subscriptionFailureStillRepairsAndVerifiesOtherScope(_ unavailable: CKDatabase.Scope,
+                                                              _ failure: SubscriptionFailure) async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: "_A")
+        defaults.set(true, forKey: cacheKey)
+        let server = FakeSubscriptionServer()
+        let base = server.client
+        var client = base
+        client.existing = { scope in
+            let ids = try await base.existing(scope)
+            if scope == unavailable, failure == .lookup || (failure == .verification && !ids.isEmpty) {
+                throw CKError(.networkFailure)
+            }
+            return ids
+        }
+        client.save = { subscription, scope in
+            if scope == unavailable, failure == .save { throw CKError(.networkFailure) }
+            try await base.save(subscription, scope)
+        }
+
+        #expect(!(await CKContainer.reconcileInboxSubscriptions(
+            client: client, forceRefresh: false, defaults: defaults, cacheKey: cacheKey
+        )))
+        #expect(defaults.object(forKey: cacheKey) == nil)
+        let healthy: CKDatabase.Scope = unavailable == .private ? .shared : .private
+        let id = healthy == .shared ? CKContainer.sharedDBSubscriptionID : CKContainer.privateDBSubscriptionID
+        #expect(server.ids(healthy) == [id])
+        #expect(server.log.filter { $0 == "read \(healthy.rawValue)" }.count == 2)
+
+        #expect(await CKContainer.reconcileInboxSubscriptions(
+            client: base, forceRefresh: false, defaults: defaults, cacheKey: cacheKey
+        ))
+        #expect(defaults.bool(forKey: cacheKey))
+        #expect(server.log.filter { $0 == "save \(id)" }.count == 1)
+    }
+
     @Test @MainActor func `iCloud account change clears the cached identity and adopts the new account`() async throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -3978,6 +4019,65 @@ struct InboxNotificationReconcilerTests {
         await inbox.clearPendingPeerMedia(inbox.pendingPeerMediaIDs(), unreadURLs: [])
         #expect(center.badgeHistory.last == 0)
         #expect(menu.tableView(menu.tableView, cellForRowAt: path).textLabel?.text == "Reset App Badge")
+    }
+
+    @Test(arguments: [true, false])
+    func `failed peer upgrade keeps the original APNs alert`(isMedia: Bool) async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        let original = DeliveredNotificationSnapshot(
+            identifier: "remote", route: "route", box: "box", isPushTrigger: true, peerTapID: nil
+        )
+        center.delivered = [original]
+        var bridge = center.makeBridge()
+        bridge.add = { request in
+            center.addedRequests.append(request)
+            #expect(center.delivered == [original])
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: bridge)
+        if isMedia {
+            inbox.recordPendingPeerMedia("event")
+        } else {
+            inbox.recordEphemeralPeerTap("event")
+        }
+        await inbox.postPeerNotification(
+            id: "event", title: "Group", body: "Flash", threadIdentifier: nil,
+            isMedia: isMedia, replacingRemoteRoute: "route", replacingRemoteBox: "box",
+            unreadInboxCount: 2, silent: true
+        )
+        #expect(center.addedRequests.count == 1)
+        #expect(center.badgeHistory.last == (isMedia ? 2 : 3))
+        await inbox.reconcile(unreadURLs: [])
+        #expect(center.delivered == [original])
+        #expect(center.removedIdentifierBatches.isEmpty)
+    }
+
+    @Test func `peer upgrade removes only matching remote cards and preserves a reused identifier`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        center.delivered = [
+            .init(identifier: "remote", route: "route", box: "box", isPushTrigger: true, peerTapID: nil),
+            .init(identifier: "event", route: "route", box: "box", isPushTrigger: true, peerTapID: nil),
+            .init(identifier: "other", route: "route", box: "other", isPushTrigger: true, peerTapID: nil),
+            .init(identifier: "local", route: "route", box: "box", isPushTrigger: false, peerTapID: nil),
+        ]
+        var bridge = center.makeBridge()
+        // Notification Center can return a snapshot taken before the upgrade became visible.
+        let prior = center.delivered
+        bridge.deliveredRequests = { prior }
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: bridge)
+        inbox.recordEphemeralPeerTap("event")
+        await inbox.postPeerNotification(
+            id: "event", title: "Group", body: "Flash", threadIdentifier: nil,
+            isMedia: false, replacingRemoteRoute: "route", replacingRemoteBox: "box",
+            unreadInboxCount: 0, silent: true
+        )
+        #expect(center.removedIdentifierBatches == [["remote"]])
+        #expect(center.delivered.map(\.identifier) == ["other", "local", "event"])
+        #expect(center.delivered.last?.peerTapID == "event")
     }
 
     @Test func `pending peer media upgrades generic APNs alert silently and deduplicates on commit`() async {

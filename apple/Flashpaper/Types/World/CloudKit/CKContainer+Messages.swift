@@ -1962,8 +1962,8 @@ extension CKContainer {
         }
     }
 
-    /// Reads both database subscriptions from the server, saves any that are missing (or all of them when
-    /// forced), and sets the account flag only after a second server read shows both registered.
+    /// Repair each database independently so an unavailable scope cannot block the other.
+    /// Only cache success after reading both registrations back from the server.
     @discardableResult
     nonisolated static func reconcileInboxSubscriptions(client: SubscriptionClient, forceRefresh: Bool,
                                                         defaults: UserDefaults, cacheKey: String) async -> Bool {
@@ -1971,8 +1971,9 @@ extension CKContainer {
             (.private, privateDBSubscriptionID),
             (.shared, sharedDBSubscriptionID),
         ]
-        do {
-            for (scope, id) in required {
+        var failed = Set<CKDatabase.Scope>()
+        for (scope, id) in required {
+            do {
                 let existing = try await client.existing(scope)
                 guard forceRefresh || subscriptionIsRequired(id, existing: existing) else { continue }
                 let subscription = CKDatabaseSubscription(subscriptionID: id)
@@ -1980,17 +1981,27 @@ extension CKContainer {
                 silentInfo.shouldSendContentAvailable = true
                 subscription.notificationInfo = silentInfo
                 try await client.save(subscription, scope)
+            } catch {
+                failed.insert(scope)
+                AppLogger.cloudKit.error("Failed subscribing in scope \(scope.rawValue): \(error.localizedDescription, privacy: .public)")
             }
-            for (scope, id) in required where subscriptionIsRequired(id, existing: try await client.existing(scope)) {
-                throw CKError(.unknownItem)
+        }
+        for (scope, id) in required where !failed.contains(scope) {
+            do {
+                if subscriptionIsRequired(id, existing: try await client.existing(scope)) {
+                    throw CKError(.unknownItem)
+                }
+            } catch {
+                failed.insert(scope)
+                AppLogger.cloudKit.error("Failed verifying subscription in scope \(scope.rawValue): \(error.localizedDescription, privacy: .public)")
             }
-            defaults.set(true, forKey: cacheKey)
-            return true
-        } catch {
+        }
+        guard failed.isEmpty else {
             defaults.removeObject(forKey: cacheKey)
-            AppLogger.cloudKit.error("Failed subscribing to database changes: \(error.localizedDescription, privacy: .public)")
             return false
         }
+        defaults.set(true, forKey: cacheKey)
+        return true
     }
 
     func removeAllSubscriptions() async {
