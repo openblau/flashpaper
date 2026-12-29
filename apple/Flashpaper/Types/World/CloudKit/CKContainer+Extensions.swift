@@ -175,6 +175,7 @@ nonisolated enum CloudKitSyncError: Error, Equatable, LocalizedError, Sendable {
     case missingShareReference
     case missingShareURL
     case shareLinkNotPublic
+    case readOnlyGroup
     case missingSigningKeys
     case missingEncryptionKey
     case noRecipientsInGroup
@@ -207,6 +208,8 @@ nonisolated enum CloudKitSyncError: Error, Equatable, LocalizedError, Sendable {
             return "Could not generate an iCloud share link for this group."
         case .shareLinkNotPublic:
             return "This group’s iCloud share is private. Enable public link sharing to share an open invite link."
+        case .readOnlyGroup:
+            return "This group is read-only. Ask the group owner to allow sending flashes."
         case .missingSigningKeys:
             return "Local signing keys are unavailable."
         case .missingEncryptionKey:

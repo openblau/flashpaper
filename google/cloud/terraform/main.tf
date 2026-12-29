@@ -30,9 +30,6 @@ locals {
     managed_by  = "terraform"
   }
 
-  avatars_bucket_name   = "flashpaper-${var.environment}-avatars"
-  envelopes_bucket_name = "flashpaper-${var.environment}-envelopes"
-
   # Zero-API-server native Firebase/GCP BaaS APIs:
   # Firestore, Storage, Firebase Auth, FCM, App Check, Hosting, Cloud Functions v2,
   # Google Weather API, and Google Maps SDK for Android.
@@ -113,16 +110,6 @@ resource "google_firestore_field" "push_route_limits_expiry" {
   ttl_config {}
 }
 
-resource "google_firestore_field" "stream_tickets_expiry" {
-  project    = var.project_id
-  database   = google_firestore_database.default.name
-  collection = "streamTickets"
-  field      = "expiresAt"
-  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
-  index_config {}
-  ttl_config {}
-}
-
 resource "google_firestore_field" "video_envelopes_expiry" {
   project    = var.project_id
   database   = google_firestore_database.default.name
@@ -131,95 +118,6 @@ resource "google_firestore_field" "video_envelopes_expiry" {
   # Matches firestore.indexes.json: TTL cleanup for undelivered VideoEnvelopes when a recipient departs.
   index_config {}
   ttl_config {}
-}
-
-# -----------------------------------------------------------------------------
-# Cloud Storage Buckets (Replaces CloudKit CKAsset)
-# -----------------------------------------------------------------------------
-
-resource "google_storage_bucket" "avatars" {
-  name                        = local.avatars_bucket_name
-  project                     = var.project_id
-  location                    = var.region
-  storage_class               = "STANDARD"
-  uniform_bucket_level_access = true
-  public_access_prevention    = "enforced"
-  force_destroy               = var.environment != "prod"
-  labels                      = local.common_labels
-
-  versioning {
-    enabled = false
-  }
-
-  lifecycle_rule {
-    condition {
-      age = 1
-    }
-    action {
-      type = "AbortIncompleteMultipartUpload"
-    }
-  }
-
-  cors {
-    origin          = ["https://${var.invite_host}"]
-    method          = ["GET", "HEAD", "PUT"]
-    response_header = ["Content-Type", "ETag", "Cache-Control"]
-    max_age_seconds = 3600
-  }
-
-  depends_on = [google_project_service.enabled]
-}
-
-resource "google_storage_bucket" "envelopes" {
-  name                        = local.envelopes_bucket_name
-  project                     = var.project_id
-  location                    = var.region
-  storage_class               = "STANDARD"
-  uniform_bucket_level_access = true
-  public_access_prevention    = "enforced"
-  force_destroy               = var.environment != "prod"
-  labels                      = local.common_labels
-
-  versioning {
-    enabled = false
-  }
-
-  # Clean up aborted resumable uploads quickly.
-  lifecycle_rule {
-    condition {
-      age = 1
-    }
-    action {
-      type = "AbortIncompleteMultipartUpload"
-    }
-  }
-
-  # Clean up temporary staging blobs after 1 day.
-  lifecycle_rule {
-    condition {
-      age            = 1
-      matches_prefix = ["tmp/"]
-    }
-    action {
-      type = "Delete"
-    }
-  }
-
-  # Long-tail orphan safety net for non-video message blobs only.
-  # Active VideoEnvelope blobs are deleted only after all recipient capability receipts
-  # are verified (1:1 parity with Apple CloudKit VideoEnvelope cleanup).
-  lifecycle_rule {
-    condition {
-      age            = var.orphaned_envelope_retention_days
-      matches_prefix = ["groups/"]
-      matches_suffix = [".dat"]
-    }
-    action {
-      type = "Delete"
-    }
-  }
-
-  depends_on = [google_project_service.enabled]
 }
 
 # -----------------------------------------------------------------------------

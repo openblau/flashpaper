@@ -38,17 +38,6 @@ variable "invite_host" {
   default     = "flashpaper.joeblau.com"
 }
 
-variable "orphaned_envelope_retention_days" {
-  description = "Safety-net GCS lifecycle age (days) for orphaned encrypted .dat message blobs under groups/."
-  type        = number
-  default     = 365
-
-  validation {
-    condition     = var.orphaned_envelope_retention_days >= 30
-    error_message = "orphaned_envelope_retention_days must be at least 30 days to protect pending deliveries."
-  }
-}
-
 variable "firestore_delete_protection" {
   description = "Enable deletion protection on the default Firestore Native database."
   type        = bool

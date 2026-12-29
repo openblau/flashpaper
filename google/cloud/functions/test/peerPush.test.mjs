@@ -64,7 +64,7 @@ function response() {
 }
 
 function fixture(send) {
-  const records = { pushLimits: {}, pushRouteLimits: {}, pushRoutes: {}, streamTickets: {} };
+  const records = { pushLimits: {}, pushRouteLimits: {}, pushRoutes: {} };
   const deleted = [];
   const refs = new Map();
   const db = {

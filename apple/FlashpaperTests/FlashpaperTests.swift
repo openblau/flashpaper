@@ -1311,11 +1311,22 @@ struct CloudKitIdentityTransitionTests {
         #expect(!MessageRoutingHelper.canWriteToGroupZone(
             isOwnedByCurrentUser: false, participantPermission: .readOnly, publicPermission: .readWrite
         ))
+        #expect(MessageRoutingHelper.targetDatabaseScope(
+            isOwnedByCurrentUser: false, participantPermission: .readOnly, publicPermission: .readWrite
+        ) == nil)
+        #expect(MessageRoutingHelper.targetDatabaseScope(
+            isOwnedByCurrentUser: false, participantPermission: .none, publicPermission: .readOnly
+        ) == nil)
         #expect(MessageRoutingHelper.canWriteToGroupZone(
             isOwnedByCurrentUser: false,
             participantPermission: CKShare.ParticipantPermission.none,
             publicPermission: .readWrite
         ))
+        #expect(MessageRoutingHelper.targetDatabaseScope(
+            isOwnedByCurrentUser: false,
+            participantPermission: CKShare.ParticipantPermission.none,
+            publicPermission: .readWrite
+        ) == .shared)
         #expect(MessageRoutingHelper.canWriteToGroupZone(
             isOwnedByCurrentUser: false, participantPermission: nil, publicPermission: .readWrite
         ))
@@ -1325,6 +1336,22 @@ struct CloudKitIdentityTransitionTests {
         #expect(MessageRoutingHelper.canWriteToGroupZone(
             isOwnedByCurrentUser: true, participantPermission: .readOnly, publicPermission: .none
         ))
+        #expect(MessageRoutingHelper.targetDatabaseScope(
+            isOwnedByCurrentUser: true, participantPermission: .readOnly, publicPermission: .none
+        ) == .private)
+    }
+
+    @Test func `sendMessages refuses publicCloudDatabase uploads`() async {
+        let record = CKRecord(recordType: .message)
+        var uploadAttempted = false
+        let result = await CKContainer.flashpaper.sendMessages(
+            OutgoingMessageBatch(records: [record], databaseScope: .public, groupName: "ReadOnly")
+        ) { _ in
+            uploadAttempted = true
+            return [:]
+        }
+        #expect(!uploadAttempted)
+        #expect(result == .failed(CloudKitSyncError.readOnlyGroup.localizedDescription))
     }
 
     @Test func `account preferences isolate autoSave visualizer and autoFlush and clear legacy global keys`() throws {

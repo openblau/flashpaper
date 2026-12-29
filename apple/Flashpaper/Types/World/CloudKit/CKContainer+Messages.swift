@@ -567,6 +567,21 @@ nonisolated enum MessageRoutingHelper {
         return myPermission == .readWrite || (myPermission == .none && publicPermission == .readWrite)
     }
 
+    /// Outgoing native CloudKit flashes must always live in the owner's private/shared iCloud zone,
+    /// never falling back to the app container's `publicCloudDatabase`.
+    static func targetDatabaseScope(isOwnedByCurrentUser: Bool,
+                                    participantPermission: CKShare.ParticipantPermission?,
+                                    publicPermission: CKShare.ParticipantPermission) -> CKDatabase.Scope? {
+        guard canWriteToGroupZone(
+            isOwnedByCurrentUser: isOwnedByCurrentUser,
+            participantPermission: participantPermission,
+            publicPermission: publicPermission
+        ) else {
+            return nil
+        }
+        return isOwnedByCurrentUser ? .private : .shared
+    }
+
     /// Determines whether an undownloaded server `Message` or expired owned `VideoEnvelope` should be flushed for `window`.
     /// - In `privateCloudDatabase` (groups owned by the current user), every expired undownloaded message
     ///   uses the owner's iCloud storage and is eligible for cleanup. Owned `VideoEnvelope` and legacy `movie-*`
@@ -804,18 +819,15 @@ extension CKContainer {
                 currentUserRecordID: currentUserID
             )
 
-            // Prefer writing directly into the group's shared CloudKit zone (zero indexes required on receiver).
-            let canWriteToGroupZone = MessageRoutingHelper.canWriteToGroupZone(
+            // Never fall back to writing outgoing media into publicCloudDatabase; require a writable
+            // group zone in the owner's personal iCloud storage (private/shared database).
+            guard let targetScope = MessageRoutingHelper.targetDatabaseScope(
                 isOwnedByCurrentUser: group.isOwnedByCurrentUser,
                 participantPermission: share.currentUserParticipant?.permission,
                 publicPermission: share.publicPermission
-            )
-
-            let targetScope: CKDatabase.Scope
-            if canWriteToGroupZone {
-                targetScope = group.isOwnedByCurrentUser ? .private : .shared
-            } else {
-                targetScope = .public
+            ) else {
+                AppLogger.cloudKit.notice("Blocked outgoing send to read-only CloudKit share")
+                return .failure(CloudKitSyncError.readOnlyGroup)
             }
 
             let recipientNames = Set(participantRecordIDs.map(\.recordName))
@@ -968,6 +980,10 @@ extension CKContainer {
             return .outcome(deliveredCount: deliveredCount, expectedCount: expectedCount,
                             groupName: batch.groupName, error: firstError)
         }
+        guard batch.databaseScope == .private || batch.databaseScope == .shared else {
+            return .outcome(deliveredCount: deliveredCount, expectedCount: expectedCount,
+                            groupName: batch.groupName, error: CloudKitSyncError.readOnlyGroup)
+        }
 
         let start = ContinuousClock.now
         defer { AppLogger.cloudKit.info("Upload of \(batch.records.count) encrypted messages took \(String(describing: start.duration(to: .now)), privacy: .public)") }
@@ -978,7 +994,7 @@ extension CKContainer {
                 saving: chunk,
                 deleting: [],
                 savePolicy: .ifServerRecordUnchanged,
-                atomically: batch.databaseScope != .public
+                atomically: true
             ).saveResults
         }
         savedCloudCount = upload.savedCount
@@ -2131,6 +2147,9 @@ extension CKContainer {
         let start = ContinuousClock.now
         let group = recipients.group
         let targetScope = recipients.scope
+        guard targetScope == .private || targetScope == .shared else {
+            throw CloudKitSyncError.readOnlyGroup
+        }
         guard let store = IdentityKeyStore.current() else { throw CloudKitSyncError.missingSigningKeys }
         if store.hasPendingIdentityUpdate || store.hasIdentityConflict { await bootstrapKeys(reset: false) }
         var pvSigning = try store.activeSigningKeyForSending()
@@ -2182,14 +2201,9 @@ extension CKContainer {
 
                 var recordName = UUID().uuidString
                 if case .movie = mediaCapture { recordName = MessageRoutingHelper.legacyMoviePrefix + recordName }
-                let id = targetScope == .public ? CKRecord.ID(recordName: recordName)
-                    : CKRecord.ID(recordName: recordName, zoneID: group.recordID.zoneID)
+                let id = CKRecord.ID(recordName: recordName, zoneID: group.recordID.zoneID)
                 let record = CKRecord(recordType: .message, recordID: id)
-                if targetScope == .public {
-                    record[MessageKey.recipient] = CKRecord.Reference(recordID: CKRecord.ID(recordName: name), action: .none)
-                } else {
-                    record.setParent(group)
-                }
+                record.setParent(group)
                 // Never publish plaintext "Photo/Video from <Name>" in CloudKit; derive locally after decrypting.
                 record[MessageKey.senderSigningKey] = signingPrivateKey.publicKey.rawRepresentation
                 record[MessageKey.media] = CKAsset(fileURL: sealed.ephemeralPublicKeyURL)

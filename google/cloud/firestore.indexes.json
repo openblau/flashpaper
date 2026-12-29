@@ -84,12 +84,6 @@
       "indexes": []
     },
     {
-      "collectionGroup": "streamTickets",
-      "fieldPath": "expiresAt",
-      "ttl": true,
-      "indexes": []
-    },
-    {
       "collectionGroup": "videoEnvelopes",
       "fieldPath": "expiresAt",
       "ttl": true,
