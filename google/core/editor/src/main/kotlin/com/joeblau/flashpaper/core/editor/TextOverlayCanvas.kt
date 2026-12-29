@@ -243,7 +243,7 @@ internal fun fitCaptionTextWidthPx(
  * - When [isEditingText] is `false`: renders a non-focusable, pass-through [Text] node so Android
  *   never restores keyboard focus on launch or after backgrounding and never blocks camera gestures.
  * - When [isEditingText] is `true`: activates live [BasicTextField] editing with white caret,
- *   autocorrect disabled, suppressed copy/paste toolbar, and simultaneous pan/pinch/rotate transforms.
+ *   autocorrect enabled, suppressed copy/paste toolbar, and simultaneous pan/pinch/rotate transforms.
  */
 @Composable
 fun TextOverlayCanvas(
@@ -559,7 +559,7 @@ private fun TextOverlayCanvasContent(
                     maxLines = maxLines,
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences,
-                        autoCorrectEnabled = false,
+                        autoCorrectEnabled = true,
                         imeAction = ImeAction.Default,
                     ),
                     modifier = transformedModifier

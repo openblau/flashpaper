@@ -1605,6 +1605,8 @@ struct CameraFlipAnimationTests {
         keyboard.sendActions(for: .touchUpInside)
         #expect(Current.editingSubject.value == .keyboard)
         #expect(text.canBecomeFirstResponder)
+        #expect(text.keyboardType == .default)
+        #expect(text.autocorrectionType == .yes)
         text.text = "Keep this caption"
         delegate.sceneDidEnterBackground(scene)
         await Task.yield()

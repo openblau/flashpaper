@@ -1,5 +1,8 @@
 package com.joeblau.flashpaper.core.editor
 
+import android.text.InputType
+import android.view.View
+import android.view.inputmethod.EditorInfo
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -7,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -50,6 +54,27 @@ class EditorComposeInteractionTest {
                 captionResetRevision = revision(),
                 modifier = Modifier.size(390.dp, 690.dp),
             )
+        }
+    }
+
+    @Test
+    fun captionRequestsAutocorrectOnTheTextKeyboard() {
+        lateinit var hostView: View
+        compose.setContent {
+            hostView = LocalView.current
+            TextOverlayCanvas(
+                state = TextOverlayState(),
+                isEditingText = true,
+                onTextChanged = { _, _ -> },
+                onTransformChanged = { _, _, _, _ -> },
+            )
+        }
+
+        compose.runOnIdle {
+            val info = EditorInfo()
+            checkNotNull(hostView.onCreateInputConnection(info))
+            assertEquals(InputType.TYPE_CLASS_TEXT, info.inputType and InputType.TYPE_MASK_CLASS)
+            assertTrue(info.inputType and InputType.TYPE_TEXT_FLAG_AUTO_CORRECT != 0)
         }
     }
 

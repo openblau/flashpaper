@@ -10,7 +10,7 @@ final class TextOverlayView: UITextView {
         translatesAutoresizingMaskIntoConstraints = false
         textAlignment = .center
         backgroundColor = .clear
-        autocorrectionType = .no
+        autocorrectionType = .yes
         tintColor = .clear
         textColor = .white
         isOpaque = false
