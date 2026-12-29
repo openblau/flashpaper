@@ -86,7 +86,7 @@ export async function handleInvitePreview(req, res, render = renderCard) {
     return;
   }
   const base = baseURL();
-  const { pathname, search, searchParams } = new URL(req.originalUrl, base);
+  const { pathname, searchParams } = new URL(req.originalUrl, base);
   const group = label(searchParams, "group");
   const admin = label(searchParams, "admin");
   res.set("X-Content-Type-Options", "nosniff");
@@ -103,7 +103,11 @@ export async function handleInvitePreview(req, res, render = renderCard) {
     else res.send(asset.body);
   } else if (pathname === "/join/card.jpg") {
     const query = previewQuery(group, admin);
-    if (search !== query) {
+    // Hosting can reorder keys and encode spaces as +. Comparing raw query strings
+    // would redirect a valid preview back to the URL the crawler just requested.
+    const labels = new URLSearchParams(query);
+    if (searchParams.size !== labels.size ||
+        [...labels].some(([key, value]) => searchParams.get(key) !== value)) {
       res.redirect(301, "/join/card.jpg" + query);
       return;
     }

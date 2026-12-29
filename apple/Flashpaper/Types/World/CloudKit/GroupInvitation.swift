@@ -19,6 +19,52 @@ struct GroupInvitation {
         return name.flatMap { $0.isEmpty ? nil : $0 } ?? "Group"
     }
 
+    /// Render locally so an iCloud invitation never sends its group name to the web preview service.
+    @concurrent
+    static func thumbnail(for title: String) async -> Data {
+        let artwork = await UIImage(resource: .inviteCard)
+        let size = CGSize(width: 800, height: 420)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.72) { _ in
+            artwork.draw(in: CGRect(origin: .zero, size: size))
+
+            // Keep the entire title inside the center square, between “Join” and the wordmark.
+            let area = CGRect(x: 210, y: 144, width: 380, height: 174)
+            let name = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+            let limit = CGSize(width: area.width, height: .greatestFiniteMagnitude)
+            func label(_ pointSize: CGFloat) -> NSAttributedString {
+                NSAttributedString(string: name, attributes: [
+                    .font: UIFont.systemFont(ofSize: pointSize, weight: .black, width: .compressed),
+                    .foregroundColor: UIColor(red: 1, green: 0.94, blue: 0.83, alpha: 1),
+                    .paragraphStyle: paragraph
+                ])
+            }
+
+            // Fit wrapped names, including scripts without word separators, without truncating them.
+            var low: CGFloat = 8
+            var high: CGFloat = 144
+            while high - low > 1 {
+                let mid = floor((low + high) / 2)
+                let bounds = label(mid).boundingRect(with: limit, options: options, context: nil)
+                if bounds.height <= area.height && bounds.width <= area.width {
+                    low = mid
+                } else {
+                    high = mid
+                }
+            }
+            let text = label(low)
+            let height = ceil(text.boundingRect(with: limit, options: options, context: nil).height)
+            text.draw(with: CGRect(x: area.minX, y: area.midY - height / 2, width: area.width, height: height),
+                      options: options, context: nil)
+        }
+    }
+
     init(group: (name: String, url: URL)? = nil,
          publicLink: String? = Bundle.main.object(forInfoDictionaryKey: "TestFlightPublicLink") as? String) {
         if let group {

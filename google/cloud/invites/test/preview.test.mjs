@@ -93,10 +93,33 @@ test("different emoji in otherwise identical titles render distinct glyphs", asy
   assert.notDeepEqual(await image("🚀"), await image("🎉"));
 });
 
-test("card URLs redirect every non-canonical query to the two ordered labels", async () => {
+test("preview images survive Hosting reordering labels and encoding spaces as +", async () => {
+  const query = "?group=Weekend%20%2B%20Crew&admin=Jo%20%26%20Zo%C3%AB";
+  const html = await (await fetch(base + "/join/invite" + query)).text();
+  const image = new URL(html.match(/property="og:image" content="([^"]+)"/)[1].replaceAll("&amp;", "&"));
+  const original = await fetch(base + image.pathname + image.search, { redirect: "error" });
+  const jpeg = Buffer.from(await original.arrayBuffer());
+  const normalized = new URLSearchParams(image.search);
+  normalized.sort();
+  for (const search of [
+    "?admin=Jo%20%26%20Zo%C3%AB&group=Weekend%20%2B%20Crew",
+    "?" + image.searchParams.toString(),
+    "?" + normalized.toString(),
+  ]) {
+    const url = base + image.pathname + search;
+    for (const method of ["HEAD", "GET"]) {
+      const response = await fetch(url, { method, redirect: "manual" });
+      assert.equal(response.status, 200, method + " " + search);
+      assert.equal(response.headers.get("content-type"), "image/jpeg");
+      if (method === "GET") assert.deepEqual(Buffer.from(await response.arrayBuffer()), jpeg);
+    }
+  }
+});
+
+test("card URLs redirect extra, duplicate or unsanitized parameters to the clean labels", async () => {
   const expected = "/join/card.jpg?group=Weekend%20%2B%20Crew&admin=Jo%20%26%20Zo%C3%AB";
   for (const query of [
-    "?admin=Jo%20%26%20Zo%C3%AB&group=Weekend%20%2B%20Crew",
+    "?admin=Jo%20%26%20Zo%C3%AB&group=Weekend%20%2B%20Crew%0A",
     "?group=Weekend+%2B+Crew&admin=Jo+%26+Zo%C3%AB&token=secret",
     "?group=Weekend%20%2B%20Crew&group=Other&admin=Jo%20%26%20Zo%C3%AB&admin=Other",
   ]) {

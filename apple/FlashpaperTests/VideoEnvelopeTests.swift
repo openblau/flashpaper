@@ -706,8 +706,8 @@ struct CloudKitPartialFailureTests {
         return CKShare(coder: unarchiver)
     }
 
-    @Test("Share metadata updates change only the title, never permissions")
-    func shareMetadataKeepsPermissions() throws {
+    @Test("An iCloud group invitation refreshes its title and artwork without changing permissions")
+    func shareMetadataKeepsPermissions() async throws {
         let group = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: UUID().uuidString, zoneID: zone))
         group[GroupKey.name] = "Hikers"
         let original = CKShare(rootRecord: group)
@@ -722,12 +722,44 @@ struct CloudKitPartialFailureTests {
         #expect(readOnly.allSatisfy { $0.permission == .readOnly })
         let before = share.participants.map { "\($0.role.rawValue):\($0.permission.rawValue)" }
 
-        #expect(CKContainer.applyMetadata(to: share, group: group))
+        #expect(await CKContainer.applyMetadata(to: share, group: group))
         #expect(share[CKShare.SystemFieldKey.title] as? String == "Hikers")
+        let card = try #require(share[CKShare.SystemFieldKey.thumbnailImageData] as? Data)
+        #expect(UIImage(data: card)?.size == CGSize(width: 800, height: 420))
+        #expect(!(await CKContainer.applyMetadata(to: share, group: group)))
+
+        // A reused link may still have the old avatar even when the title matches.
+        let avatar = try #require(UIImage(systemName: "person.2.fill")?.pngData())
+        share[CKShare.SystemFieldKey.thumbnailImageData] = avatar
+        #expect(!(await CKContainer.applyMetadata(to: share, group: group, refreshThumbnail: false)))
+        #expect(share[CKShare.SystemFieldKey.thumbnailImageData] as? Data == avatar)
+        #expect(await CKContainer.applyMetadata(to: share, group: group))
+        #expect(share[CKShare.SystemFieldKey.thumbnailImageData] as? Data == card)
+
+        group[GroupKey.name] = "Weekend Crew"
+        #expect(await CKContainer.applyMetadata(to: share, group: group, refreshThumbnail: false))
+        #expect(share[CKShare.SystemFieldKey.title] as? String == "Weekend Crew")
+        let renamed = try #require(share[CKShare.SystemFieldKey.thumbnailImageData] as? Data)
+        #expect(renamed != card)
+        #expect(renamed == (await GroupInvitation.thumbnail(for: "Weekend Crew")))
+        group[GroupKey.name] = nil
+        #expect(!(await CKContainer.applyMetadata(to: share, group: group, refreshThumbnail: false)))
+        #expect(share[CKShare.SystemFieldKey.title] as? String == "Weekend Crew")
+        #expect(share[CKShare.SystemFieldKey.thumbnailImageData] as? Data == renamed)
         #expect(share.publicPermission == .readOnly)
         #expect(share.participants.map { "\($0.role.rawValue):\($0.permission.rawValue)" } == before)
         #expect(share.participants.filter { $0.role != .owner }.allSatisfy { $0.permission == .readOnly })
-        #expect(!CKContainer.applyMetadata(to: share, group: group))
+    }
+
+    @Test("iCloud invitation cards support long and multilingual names")
+    func invitationArtwork() async {
+        let names = ["Weekend Crew", "Hikers", "Friends & Family 🎉", "春の旅 🌸", "مغامراتنا", String(repeating: "W", count: 120)]
+        for (index, name) in names.enumerated() {
+            let card = await GroupInvitation.thumbnail(for: name)
+            #expect(UIImage(data: card)?.size == CGSize(width: 800, height: 420))
+            #expect(card.count < 100_000)
+            Attachment.record(card, named: "invitation-\(index).jpg")
+        }
     }
 
     @Test("An invitation stamped while the clock ran ahead expires one day after the clock is corrected")

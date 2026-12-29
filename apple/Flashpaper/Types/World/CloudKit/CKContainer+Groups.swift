@@ -215,13 +215,12 @@ extension CKContainer {
         }
 
         group[GroupKey.name] = title
-        share?[CKShare.SystemFieldKey.title] = title
+        if let share { await Self.applyMetadata(to: share, group: group) }
         let url = URL.randomURL
         defer { if avatar != nil { try? FileManager.default.removeItem(at: url) } }
         if let avatar {
             try avatar.write(to: url, options: .atomic)
             group[GroupKey.avatar] = CKAsset(fileURL: url)
-            share?[CKShare.SystemFieldKey.thumbnailImageData] = groupThumbnail(from: avatar)
         }
 
         guard AccountScope.current() == accountScope else { throw CloudKitSyncError.remoteIdentityChanged }
@@ -268,47 +267,58 @@ extension CKContainer {
     /// Only an explicit owner action can create or expose a publicly joinable iCloud invite link.
     /// Existing private or read-only shares throw `shareLinkNotPublic` unless the owner explicitly confirms upgrading.
     func createOrReuseInvitationURL(for group: CKRecord, allowPublicUpgrade: Bool = false) async throws -> URL {
+        let share = try await ownedGroupShare(for: group, mode: .publicLink(allowUpgrade: allowPublicUpgrade))
+        guard share.publicPermission == .readWrite, let url = share.url else {
+            throw CloudKitSyncError.missingShareURL
+        }
+        return url
+    }
+
+    private enum SharingMode {
+        case manage
+        case publicLink(allowUpgrade: Bool)
+    }
+
+    private func ownedGroupShare(for group: CKRecord, mode: SharingMode) async throws -> CKShare {
         guard group.recordType == .group, group.isOwnedByCurrentUser else {
             throw CloudKitSyncError.missingShareReference
         }
-        let (currentUserID, _) = try await verifiedLiveAccountScope()
+        let (currentUserID, accountScope) = try await verifiedLiveAccountScope()
         // The editor can outlive a revoked link. Use the saved record, never unsaved edits.
         let saved = try await privateCloudDatabase.record(for: group.recordID)
         guard saved.hasVerifiedOwnership(currentUserID: currentUserID) else {
             throw CKError(.permissionFailure)
         }
         if let shareID = saved.share?.recordID {
-            guard var share = try await privateCloudDatabase.record(for: shareID) as? CKShare else {
+            guard let share = try await privateCloudDatabase.record(for: shareID) as? CKShare else {
                 throw CloudKitSyncError.missingShareReference
             }
-            var changed = Self.applyMetadata(to: share, group: saved)
-            if Self.requiresPublicLinkUpgrade(for: share) {
-                guard allowPublicUpgrade else { throw CloudKitSyncError.shareLinkNotPublic }
+            var upgraded = false
+            if case let .publicLink(allowUpgrade) = mode, Self.requiresPublicLinkUpgrade(for: share) {
+                guard allowUpgrade else { throw CloudKitSyncError.shareLinkNotPublic }
                 share.publicPermission = .readWrite
-                changed = true
+                upgraded = true
             }
-            if changed, let updated = try await privateCloudDatabase.save(share) as? CKShare {
-                share = updated
+            let changed = await Self.applyMetadata(to: share, group: saved)
+            guard AccountScope.current() == accountScope else { throw CloudKitSyncError.remoteIdentityChanged }
+            guard changed || upgraded else { return share }
+            guard let updated = try await privateCloudDatabase.save(share) as? CKShare else {
+                throw CloudKitSyncError.missingShareReference
             }
-            guard share.publicPermission == .readWrite, let url = share.url else {
-                throw CloudKitSyncError.missingShareURL
-            }
-            return url
+            return updated
         }
 
         let share = CKShare(rootRecord: saved)
-        share.publicPermission = .readWrite
-        share[CKShare.SystemFieldKey.title] = GroupInvitation.name(of: saved)
-        if let thumbnailData = await loadGroupThumbnailData(from: saved) {
-            share[CKShare.SystemFieldKey.thumbnailImageData] = thumbnailData
-        }
+        if case .publicLink = mode { share.publicPermission = .readWrite }
+        await Self.applyMetadata(to: share, group: saved)
+        guard AccountScope.current() == accountScope else { throw CloudKitSyncError.remoteIdentityChanged }
         let result = try await privateCloudDatabase.modifyRecords(saving: [saved, share], deleting: [], atomically: true)
         for value in result.saveResults.values { _ = try value.get() }
-        guard let created = try result.saveResults[share.recordID]?.get() as? CKShare,
-              created.publicPermission == .readWrite,
-              let url = created.url else { throw CloudKitSyncError.missingShareURL }
+        guard let created = try result.saveResults[share.recordID]?.get() as? CKShare else {
+            throw CloudKitSyncError.missingShareReference
+        }
         Task { await fetchAllGroups(afterChange: true) }
-        return url
+        return created
     }
 
     /// Resolves the CloudKit share URL for Tap to Pair.
@@ -324,8 +334,7 @@ extension CKContainer {
 
         var activeShare = share
         if group.isOwnedByCurrentUser {
-            guard try await verifyGroupOwnership(group) else { throw CKError(.permissionFailure) }
-            activeShare = try await updateShareMetadataIfNeeded(activeShare, group: group)
+            activeShare = try await updateShareMetadataIfNeeded(activeShare, group: group, refreshThumbnail: true)
         }
 
         guard let url = activeShare.url else {
@@ -334,24 +343,30 @@ extension CKContainer {
         return url
     }
 
-    /// Keeps the share title in sync without changing participant or public permissions.
+    /// Background refresh and recipient lookup only need new artwork when a title changes.
     @discardableResult
-    func updateShareMetadataIfNeeded(_ share: CKShare, group: CKRecord) async throws -> CKShare {
+    func updateShareMetadataIfNeeded(_ share: CKShare, group: CKRecord, refreshThumbnail: Bool = false) async throws -> CKShare {
         guard group.isOwnedByCurrentUser else { return share }
         guard try await verifyGroupOwnership(group) else { throw CKError(.permissionFailure) }
-        guard Self.applyMetadata(to: share, group: group) else { return share }
+        guard await Self.applyMetadata(to: share, group: group, refreshThumbnail: refreshThumbnail) else { return share }
         if let saved = try await privateCloudDatabase.save(share) as? CKShare {
             return saved
         }
         return share
     }
 
-    /// Copies the group title onto its share. Participant roles and permissions are never touched,
-    /// so a member the owner made read-only stays read-only. Returns whether the share changed.
-    nonisolated static func applyMetadata(to share: CKShare, group: CKRecord) -> Bool {
-        guard let title = group[GroupKey.name] as? String, !title.isEmpty,
-              (share[CKShare.SystemFieldKey.title] as? String) != title else { return false }
-        share[CKShare.SystemFieldKey.title] = title
+    /// Refresh legacy avatar thumbnails even when the title already matches. Never change permissions.
+    @discardableResult
+    static func applyMetadata(to share: CKShare, group: CKRecord, refreshThumbnail: Bool = true) async -> Bool {
+        let previousTitle = share[CKShare.SystemFieldKey.title] as? String
+        // A partial group fetch must not replace a saved title with a placeholder.
+        let title = GroupName.usable(group[GroupKey.name] as? String) ?? previousTitle ?? "Group"
+        let renamed = previousTitle != title
+        guard renamed || refreshThumbnail else { return false }
+        let thumbnail = await GroupInvitation.thumbnail(for: title)
+        if renamed { share[CKShare.SystemFieldKey.title] = title }
+        guard (share[CKShare.SystemFieldKey.thumbnailImageData] as? Data) != thumbnail else { return renamed }
+        share[CKShare.SystemFieldKey.thumbnailImageData] = thumbnail
         return true
     }
 
@@ -567,49 +582,19 @@ extension CKContainer {
 
     func manage(group record: CKRecord, sender: UIViewController) async {
         do {
-            let groupTitle = record[GroupKey.name] as? String ?? L10n.titleJoinGroup
-            let thumbnailData = await loadGroupThumbnailData(from: record)
-
             let share: CKShare
-            if let shareRecordID = record.share?.recordID {
-                let db = database(for: record)
-                guard let existing = try await db.record(for: shareRecordID) as? CKShare else { return }
-                share = existing
+            if record.isOwnedByCurrentUser {
+                share = try await ownedGroupShare(for: record, mode: .manage)
             } else {
-                guard record.isOwnedByCurrentUser else { return }
-                let saved = try await privateCloudDatabase.record(for: record.recordID)
-                if let existingID = saved.share?.recordID,
-                   let existing = try await privateCloudDatabase.record(for: existingID) as? CKShare {
-                    share = existing
-                } else {
-                    let created = CKShare(rootRecord: saved)
-                    created[CKShare.SystemFieldKey.title] = groupTitle
-                    if let thumbnailData {
-                        created[CKShare.SystemFieldKey.thumbnailImageData] = thumbnailData
-                    }
-                    let result = try await privateCloudDatabase.modifyRecords(saving: [saved, created], deleting: [], atomically: true)
-                    for value in result.saveResults.values { _ = try value.get() }
-                    guard let savedShare = try result.saveResults[created.recordID]?.get() as? CKShare else {
-                        throw CloudKitSyncError.missingShareReference
-                    }
-                    share = savedShare
-                    Task { await fetchAllGroups(afterChange: true) }
-                }
+                guard let shareID = record.share?.recordID,
+                      let existing = try await sharedCloudDatabase.record(for: shareID) as? CKShare else { return }
+                share = existing
             }
 
             guard !Task.isCancelled, sender.canPresentGroupShare else { return }
-
-            if record.isOwnedByCurrentUser {
-                guard try await verifyGroupOwnership(record) else { return }
-                share[CKShare.SystemFieldKey.title] = groupTitle
-                if let thumbnailData {
-                    share[CKShare.SystemFieldKey.thumbnailImageData] = thumbnailData
-                }
-            }
-
             let coordinator = CloudSharingCoordinator.shared
-            coordinator.currentTitle = groupTitle
-            coordinator.currentThumbnailData = thumbnailData
+            coordinator.currentTitle = share[CKShare.SystemFieldKey.title] as? String ?? GroupInvitation.name(of: record)
+            coordinator.currentThumbnailData = share[CKShare.SystemFieldKey.thumbnailImageData] as? Data
 
             let controller = UICloudSharingController(share: share, container: self)
             controller.availablePermissions = [.allowPublic, .allowPrivate, .allowReadWrite]
@@ -828,21 +813,6 @@ extension CKContainer {
     }
 
     // MARK: - Private
-
-    nonisolated private func groupThumbnail(from data: Data) -> Data? {
-        UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 180, height: 180))?.jpegData(compressionQuality: 0.9)
-    }
-
-    @concurrent
-    private func loadGroupThumbnailData(from record: CKRecord) async -> Data? {
-        if let data = GroupAvatarCache.avatarData(for: record) {
-            return groupThumbnail(from: data)
-        }
-        return UIImage(systemName: "person.2.fill",
-                       withConfiguration: UIImage.SymbolConfiguration(scale: .large))?
-            .withTintColor(.systemOrange, renderingMode: .alwaysOriginal)
-            .pngData()
-    }
 
     private func configurePopover(for controller: UIViewController, sourceView: UIView?) {
         guard let popover = controller.popoverPresentationController, let sourceView else { return }

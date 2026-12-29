@@ -4,6 +4,22 @@ Open [editor.html](editor.html) in a browser to change either name and export a 
 
 ![Join CONTENT, invited by Joe Blau on Flashpaper](preview.png)
 
+## iCloud group invitations
+
+Flashpaper renders the saved group name on the phone using the same artwork. The iCloud card omits the inviter byline and keeps the title inside the center square for cropped previews. The app stores the JPEG on the group’s `CKShare` and supplies it to the iCloud sharing controller. Group avatars stay separate. Reusing a link as the owner refreshes an older thumbnail without changing the link.
+
+To refresh the bundled template after changing the artwork, run the following from `google/cloud/invites` after installing dependencies. A zero-width space leaves the title area empty while preserving the “Join” lettering and wordmark.
+
+```sh
+npm run build
+node --input-type=module <<'JS'
+import { writeFile } from "node:fs/promises";
+import { render } from "./render.js";
+await writeFile("../../../apple/Flashpaper/Resources/Assets.xcassets/InviteCard.imageset/InviteCard.jpg",
+  await render("\u200b", ""));
+JS
+```
+
 ## Firebase Hosting
 
 The [live invitation page](https://flashpaper-app.web.app/join/) and the [Open Graph image](https://flashpaper-app.web.app/join/card.jpg?group=Weekend%20Crew&admin=Joe%20Blau) use the same artwork as the offline editor. Try the [preview page](https://flashpaper-app.web.app/join/invite?group=Weekend%20Crew&admin=Joe%20Blau) without creating or consuming an invitation.
