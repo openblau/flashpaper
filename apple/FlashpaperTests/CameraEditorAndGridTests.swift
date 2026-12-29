@@ -1376,6 +1376,11 @@ struct CameraGroupGridTests {
     func paging(width: Int) throws {
         let grid = ContactsCollectionView()
         grid.frame = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(width) / 2)
+        // Four columns and two rows share one-point gaps. UIKit rounds each tile
+        // origin to the nearest pixel, which can differ between 2× and 3× screens.
+        let columnStride = (grid.bounds.width + 1) / 4
+        let rowStride = (grid.bounds.height + 1) / 2
+        let edgeTolerance = 0.5 / max(1, grid.traitCollection.displayScale) + 0.001
         let records = (0 ..< 17).map { _ in CKRecord(recordType: .group) }
         for (count, pages) in [(8, 1), (9, 2), (16, 2), (17, 3), (1, 1)] {
             #expect(grid.showGroups(Array(records.prefix(count))) == pages)
@@ -1384,8 +1389,9 @@ struct CameraGroupGridTests {
             #expect(abs(grid.contentSize.width - CGFloat(width * pages)) < 1)
             let index = count - 1
             let last = try #require(grid.layoutAttributesForItem(at: IndexPath(item: index, section: 0)))
-            #expect(abs(last.frame.minX - CGFloat(index / 8 * width) - CGFloat(index % 4 * width) / 4) < 1)
-            #expect(abs(last.frame.minY - CGFloat(index % 8 / 4 * width) / 4) < 1)
+            let pageOrigin = CGFloat(index / 8 * width)
+            #expect(abs(last.frame.minX - pageOrigin - CGFloat(index % 4) * columnStride) <= edgeTolerance)
+            #expect(abs(last.frame.minY - CGFloat(index % 8 / 4) * rowStride) <= edgeTolerance)
         }
     }
 }
