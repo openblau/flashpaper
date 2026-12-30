@@ -12,7 +12,9 @@ import com.joeblau.flashpaper.core.camera.VideoCaptureController
 import com.joeblau.flashpaper.core.camera.VideoRecordingResult
 import com.joeblau.flashpaper.core.editor.InkStroke
 import com.joeblau.flashpaper.core.editor.NormalizedPoint
+import com.joeblau.flashpaper.core.editor.MAX_EDITOR_BITMAP_DIMENSION_PX
 import com.joeblau.flashpaper.core.editor.areEditorBitmapDimensionsValid
+import com.joeblau.flashpaper.core.editor.captureCanvasHeightPx
 import com.joeblau.flashpaper.core.haptics.RecordingHapticsEngine
 import com.joeblau.flashpaper.core.model.AppPreferencesRepository
 import com.joeblau.flashpaper.core.model.CaptureMediaType
@@ -361,6 +363,10 @@ class Pack7CameraInvariantsTest {
             assertTrue(
                 "Viewport ${w}x${h} produced invalid watermark size ${safeW}x${safeH}",
                 areEditorBitmapDimensionsValid(safeW, safeH),
+            )
+            assertTrue(
+                "Viewport ${w}x${h} can't cover the saved frame at ${safeW}x${safeH}",
+                captureCanvasHeightPx(safeW, safeH) <= MAX_EDITOR_BITMAP_DIMENSION_PX + 1,
             )
         }
     }

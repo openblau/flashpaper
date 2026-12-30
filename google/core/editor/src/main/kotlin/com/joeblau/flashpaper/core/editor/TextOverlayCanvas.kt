@@ -591,6 +591,7 @@ private fun TextOverlayCanvasContent(
 /**
  * Renders [TextOverlayState] onto a transparent ARGB_8888 [Bitmap] matching the live on-screen
  * position, scale, rotation, typography, and drop shadow for photo/video compositing.
+ * The preview ([widthPx] x [heightPx]) is centered vertically when [canvasHeightPx] is taller.
  * Returns `null` when [state] has no visible text or dimensions are invalid.
  */
 fun renderTextToBitmap(
@@ -598,10 +599,12 @@ fun renderTextToBitmap(
     widthPx: Int,
     heightPx: Int,
     referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
+    canvasHeightPx: Int = heightPx,
 ): Bitmap? {
-    if (!state.hasText || !areEditorBitmapDimensionsValid(widthPx, heightPx)) return null
-    val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+    if (!state.hasText || heightPx <= 0 || !areEditorBitmapDimensionsValid(widthPx, canvasHeightPx)) return null
+    val bitmap = Bitmap.createBitmap(widthPx, canvasHeightPx, Bitmap.Config.ARGB_8888)
     val canvas = android.graphics.Canvas(bitmap)
+    canvas.translate(0f, (canvasHeightPx - heightPx) / 2f)
     renderTextOntoCanvas(
         canvas = canvas,
         state = state,

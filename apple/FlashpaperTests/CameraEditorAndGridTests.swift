@@ -1366,7 +1366,9 @@ struct CameraGroupGridTests {
             #expect(card.center == CGPoint(x: overlay.bounds.midX, y: overlay.bounds.midY))
             let image = try #require(card.subviews.first as? UIImageView)
             #expect(image.image != nil)
-            #expect((image.subviews.first as? UIImageView)?.image === watermark)
+            let edits = try #require(image.subviews.first as? UIImageView)
+            #expect(edits.image === watermark)
+            #expect(edits.contentMode == image.contentMode)
         }
         flight.cancel(current)
         #expect(host.subviews.count == 2)
@@ -1646,7 +1648,8 @@ struct CameraFlipAnimationTests {
 
         // At 8× the glyph extends outside the center half of the capture.
         let watermark = try #require(overlay.captureWatermarkImage())
-        #expect(watermark.size == host.bounds.size)
+        #expect(watermark.size.width == 400)
+        #expect(abs(watermark.size.height - 400 * 16 / 9) < 1)
         let image = try #require(watermark.cgImage)
         let context = try #require(CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8,
                                              bytesPerRow: 64, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
@@ -1658,6 +1661,62 @@ struct CameraFlipAnimationTests {
         #expect(container.transform.a == 8)
         overlay.scaleText(by: 0.01)
         #expect(abs(container.transform.a - 0.4) < 0.001)
+    }
+
+    @Test("A caption larger than the preview reaches the top and bottom of the saved photo and video", arguments: [40, 1])
+    @MainActor
+    func captionFillsSavedFrame(_ scale: CGFloat) throws {
+        // The saved frame is 9:16. This preview shows only the middle 1080 x 1585 of it.
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 402, height: 590))
+        let overlay = CameraOverlayView()
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+        try #require(overlay.descendant(TextOverlayView.self)).text = "🟡"
+        host.layoutIfNeeded()
+        overlay.scaleText(by: scale)
+        let watermark = try #require(overlay.captureWatermarkImage())
+
+        let size = CGSize(width: 1080, height: 1920)
+        let photo = PhotoCompositor.compositeWatermark(watermark, onto: makeSolidImage(size: size, color: .black))
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 1080, 1920, kCVPixelFormatType_32BGRA, cameraPixelAttributes, &storage) == kCVReturnSuccess)
+        let blank = try #require(storage)
+        CVPixelBufferLockBaseAddress(blank, [])
+        memset(CVPixelBufferGetBaseAddress(blank), 0, CVPixelBufferGetBytesPerRow(blank) * 1920)
+        CVPixelBufferUnlockBaseAddress(blank, [])
+        let sample = try CMSampleBuffer(imageBuffer: blank, dataReady: true,
+                                        formatDescription: CMVideoFormatDescription(imageBuffer: blank),
+                                        sampleTiming: CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                                                         presentationTimeStamp: .zero, decodeTimeStamp: .invalid),
+                                        makeDataReadyHandler: { _ in noErr })
+        let caption = try #require(watermark.cgImage)
+        let edits = try #require(FrameWatermark(caption, size: size))
+        let output = try #require(try edits.apply(to: sample).imageBuffer)
+        let frame = CIImage(cvPixelBuffer: output)
+        let video = try #require(CIContext().createCGImage(frame, from: frame.extent))
+        let still = try #require(photo.cgImage)
+
+        for (label, image) in [("photo", still), ("video", video)] {
+            let context = try #require(CGContext(data: nil, width: 1080, height: 1920, bitsPerComponent: 8, bytesPerRow: 1080,
+                                                 space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+            context.draw(image, in: CGRect(origin: .zero, size: size))
+            let pixels = try #require(context.data?.assumingMemoryBound(to: UInt8.self))
+            let painted = (0 ..< 1920).filter { row in (0 ..< 1080).contains { pixels[row * 1080 + $0] > 100 } }
+            let first = try #require(painted.first, "\(label): caption missing")
+            let last = try #require(painted.last)
+            if scale > 1 {
+                #expect(first < 5 && last > 1914, "\(label): caption cut off at rows \(first) and \(last)")
+            } else {
+                // A caption inside the preview keeps its size and stays centered.
+                #expect(abs(first + last - 1920) < 40, "\(label): caption moved to rows \(first)-\(last)")
+                #expect((40 ... 130).contains(last - first), "\(label): caption resized to \(last - first) rows")
+            }
+        }
     }
 
     @Test("Typing and backspacing a scaled or rotated multi-line caption never collapses or clips the textbox")

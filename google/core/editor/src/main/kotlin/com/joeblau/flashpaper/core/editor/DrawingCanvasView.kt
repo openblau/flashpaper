@@ -592,6 +592,7 @@ private fun buildComposeSmoothPath(
 
 /**
  * Renders [DrawingState] onto an offscreen ARGB_8888 [Bitmap] for photo/video watermark compositing.
+ * The preview ([widthPx] x [heightPx]) is centered vertically when [canvasHeightPx] is taller.
  * Returns `null` when [state] has no strokes or dimensions are invalid.
  */
 fun renderDrawingToBitmap(
@@ -599,10 +600,12 @@ fun renderDrawingToBitmap(
     widthPx: Int,
     heightPx: Int,
     referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
+    canvasHeightPx: Int = heightPx,
 ): Bitmap? {
-    if (state.isEmpty || !areEditorBitmapDimensionsValid(widthPx, heightPx)) return null
-    val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+    if (state.isEmpty || heightPx <= 0 || !areEditorBitmapDimensionsValid(widthPx, canvasHeightPx)) return null
+    val bitmap = Bitmap.createBitmap(widthPx, canvasHeightPx, Bitmap.Config.ARGB_8888)
     val canvas = android.graphics.Canvas(bitmap)
+    canvas.translate(0f, (canvasHeightPx - heightPx) / 2f)
     renderDrawingOntoCanvas(
         canvas = canvas,
         state = state,

@@ -29,6 +29,7 @@ import com.joeblau.flashpaper.core.editor.DEFAULT_DRAWING_REFERENCE_WIDTH_DP
 import com.joeblau.flashpaper.core.editor.DrawingState
 import com.joeblau.flashpaper.core.editor.InkStroke
 import com.joeblau.flashpaper.core.editor.MAX_EDITOR_BITMAP_DIMENSION_PX
+import com.joeblau.flashpaper.core.editor.captureCanvasHeightPx
 import com.joeblau.flashpaper.core.editor.renderDrawingToBitmap
 import com.joeblau.flashpaper.core.editor.renderTextToBitmap
 import com.joeblau.flashpaper.core.editor.renderWatermarkToBitmap
@@ -567,6 +568,7 @@ class AndroidCaptureMediaProcessor(
     ): Result<File> = withContext(ioDispatcher) {
         try {
             val (safeWidth, safeHeight) = CameraViewModel.computeOffscreenWatermarkSize(previewWidthPx, previewHeightPx)
+            val canvasHeight = captureCanvasHeightPx(safeWidth, safeHeight).coerceAtMost(MAX_EDITOR_BITMAP_DIMENSION_PX)
             val refWidthDp = if (previewWidthDp.isFinite() && previewWidthDp > 0f) {
                 previewWidthDp
             } else {
@@ -574,13 +576,13 @@ class AndroidCaptureMediaProcessor(
             }
 
             val drawingBitmap = if (hasWatermark && !editState.drawing.isEmpty) {
-                renderDrawingToBitmap(editState.drawing, safeWidth, safeHeight, refWidthDp)
+                renderDrawingToBitmap(editState.drawing, safeWidth, safeHeight, refWidthDp, canvasHeight)
                     ?: error("Unable to allocate the drawing overlay.")
             } else {
                 null
             }
             val textBitmap = if (hasWatermark && editState.text.hasText) {
-                renderTextToBitmap(editState.text, safeWidth, safeHeight, refWidthDp)
+                renderTextToBitmap(editState.text, safeWidth, safeHeight, refWidthDp, canvasHeight)
                     ?: error("Unable to allocate the caption overlay.")
             } else {
                 null
@@ -626,6 +628,7 @@ class AndroidCaptureMediaProcessor(
     ): Result<File> = withContext(ioDispatcher) {
         try {
             val (safeWidth, safeHeight) = CameraViewModel.computeOffscreenWatermarkSize(previewWidthPx, previewHeightPx)
+            val canvasHeight = captureCanvasHeightPx(safeWidth, safeHeight).coerceAtMost(MAX_EDITOR_BITMAP_DIMENSION_PX)
             val refWidthDp = if (previewWidthDp.isFinite() && previewWidthDp > 0f) {
                 previewWidthDp
             } else {
@@ -633,13 +636,13 @@ class AndroidCaptureMediaProcessor(
             }
 
             val drawingBitmap = if (hasWatermark && !editState.drawing.isEmpty) {
-                renderDrawingToBitmap(editState.drawing, safeWidth, safeHeight, refWidthDp)
+                renderDrawingToBitmap(editState.drawing, safeWidth, safeHeight, refWidthDp, canvasHeight)
                     ?: error("Unable to allocate the drawing overlay.")
             } else {
                 null
             }
             val textBitmap = if (hasWatermark && editState.text.hasText) {
-                renderTextToBitmap(editState.text, safeWidth, safeHeight, refWidthDp)
+                renderTextToBitmap(editState.text, safeWidth, safeHeight, refWidthDp, canvasHeight)
                     ?: error("Unable to allocate the caption overlay.")
             } else {
                 null
@@ -2843,7 +2846,7 @@ class CameraViewModel(
             )
             val maxScale = minOf(
                 MAX_EDITOR_BITMAP_DIMENSION_PX.toFloat() / previewWidthPx.toFloat(),
-                MAX_EDITOR_BITMAP_DIMENSION_PX.toFloat() / previewHeightPx.toFloat(),
+                MAX_EDITOR_BITMAP_DIMENSION_PX.toFloat() / captureCanvasHeightPx(previewWidthPx, previewHeightPx),
             )
             val scale = minOf(upscale, maxScale)
             return (previewWidthPx * scale).roundToInt().coerceIn(1, MAX_EDITOR_BITMAP_DIMENSION_PX) to

@@ -177,18 +177,26 @@ final class CameraOverlayView: UIView {
 
     // MARK: - Watermark Snapshot
 
+    /// Saved photos and videos are 9:16, which is taller than the preview. Cover the whole frame, centered
+    /// on the preview, so a caption or drawing that runs past the preview isn't sliced off at its edges.
+    static func captureArea(for preview: CGRect) -> CGRect {
+        preview.insetBy(dx: 0, dy: min(0, (preview.height - preview.width * 16 / 9) / 2))
+    }
+
     func captureWatermarkImage() -> UIImage? {
         guard !isWatermarkClean() else { return nil }
         updateAnnotationTextSize()
         watermarkContainerView.layoutIfNeeded()
         let bounds = watermarkContainerView.bounds
         guard !bounds.isEmpty else { return nil }
+        let area = Self.captureArea(for: bounds)
         let format = UIGraphicsImageRendererFormat()
         format.scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : 2
-        return UIGraphicsImageRenderer(size: bounds.size, format: format).image { context in
+        return UIGraphicsImageRenderer(size: area.size, format: format).image { context in
+            context.cgContext.translateBy(x: -area.minX, y: -area.minY)
             if !canvasView.drawing.bounds.isEmpty {
                 canvasView.traitCollection.performAsCurrent {
-                    canvasView.drawing.image(from: bounds, scale: format.scale).draw(in: bounds)
+                    canvasView.drawing.image(from: area, scale: format.scale).draw(in: area)
                 }
             }
             if !annotationTextView.text.isEmpty {

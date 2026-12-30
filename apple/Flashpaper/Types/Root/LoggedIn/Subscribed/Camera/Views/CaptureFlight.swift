@@ -104,6 +104,8 @@ final class CaptureFlight {
         if let watermark {
             let edits = UIImageView(frame: photo.bounds)
             edits.image = watermark
+            // The edits cover the full 9:16 capture. Crop them to the card like the photo.
+            edits.contentMode = .scaleAspectFill
             photo.addSubview(edits)
         }
         landing.addSubview(card)

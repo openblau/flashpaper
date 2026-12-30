@@ -13,6 +13,7 @@ import com.joeblau.flashpaper.core.editor.CameraSensorControlState
 import com.joeblau.flashpaper.core.editor.EditorSwatchColors
 import com.joeblau.flashpaper.core.editor.InkStroke
 import com.joeblau.flashpaper.core.editor.NormalizedPoint
+import com.joeblau.flashpaper.core.editor.captureCanvasHeightPx
 import com.joeblau.flashpaper.core.haptics.RecordingHapticsEngine
 import com.joeblau.flashpaper.core.model.AppPreferencesRepository
 import com.joeblau.flashpaper.core.model.CameraEditorTool
@@ -1186,7 +1187,8 @@ class CameraFeatureTest {
         val originalWidth = 2400
         val originalHeight = 1400
         val (width, height) = CameraViewModel.computeOffscreenWatermarkSize(originalWidth, originalHeight)
-        assertTrue(width >= 1080 && height >= 1920)
+        // The bitmap covers the whole 9:16 frame around the preview, so that is what must be big enough.
+        assertTrue(width >= 1080 && captureCanvasHeightPx(width, height) >= 1920)
         assertEquals(originalWidth.toFloat() / originalHeight, width.toFloat() / height, 0.001f)
     }
 

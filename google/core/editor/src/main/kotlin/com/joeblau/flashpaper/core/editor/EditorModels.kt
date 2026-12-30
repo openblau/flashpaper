@@ -618,6 +618,13 @@ object CameraEditorToolOrdering {
 const val MAX_EDITOR_BITMAP_DIMENSION_PX: Int = 4096
 const val MAX_EDITOR_BITMAP_PIXEL_COUNT: Long = 16_777_216L
 
+/**
+ * Saved photos and videos are 9:16, which is taller than the preview. Returns the height of the whole
+ * saved frame at the preview's scale, so edits that run past the preview aren't sliced off at its edges.
+ */
+fun captureCanvasHeightPx(previewWidthPx: Int, previewHeightPx: Int): Int =
+    maxOf(previewHeightPx, (previewWidthPx * 16f / 9f).roundToInt())
+
 fun areEditorBitmapDimensionsValid(widthPx: Int, heightPx: Int): Boolean =
     widthPx > 0 && heightPx > 0 &&
         widthPx <= MAX_EDITOR_BITMAP_DIMENSION_PX && heightPx <= MAX_EDITOR_BITMAP_DIMENSION_PX &&
