@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.core.editor
 
+import android.graphics.Color
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
@@ -29,6 +30,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -71,6 +73,17 @@ class Pack5EditorInvariantsTest {
         assertEquals(boundsAt1x.height, boundsAt2x.height, 1f)
         assertEquals(boundsAt1x.width, boundsAtSmall.width, 1f)
         assertEquals(boundsAt1x.height, boundsAtSmall.height, 1f)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun captureRendersTheCaptionBeyondFourTimesItsOriginalSize() {
+        val caption = TextOverlayState(text = "W").withTransform(scaleFactor = 8f)
+        val image = requireNotNull(renderTextToBitmap(caption, 400, 600, referenceWidthDp = 400f))
+        // At 8× the white glyph reaches the left quarter of the capture.
+        val leftQuarter = IntArray(100 * image.height)
+        image.getPixels(leftQuarter, 0, 100, 0, 0, 100, image.height)
+        assertTrue(leftQuarter.any { it == Color.WHITE })
     }
 
     @Test

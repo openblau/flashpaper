@@ -104,7 +104,6 @@ final class CameraOverlayView: UIView {
     }
 
     private static let minTextScale: CGFloat = 0.4
-    private static let maxTextScale: CGFloat = 4.0
 
     // Keep pinch/rotate/pan transforms off UITextView itself: UIKit sizes
     // TextKit 2's textContainer from frame.size, which shrinks or skews when
@@ -227,15 +226,19 @@ final class CameraOverlayView: UIView {
     @objc func zoomTextAction(_ gesture: UIPinchGestureRecognizer) {
         switch gesture.state {
         case .began, .changed:
-            let currentScale = hypot(annotationTransformContainer.transform.a, annotationTransformContainer.transform.b)
-            guard currentScale > 0, gesture.scale > 0 else { return }
-            let targetScale = min(Self.maxTextScale, max(Self.minTextScale, currentScale * gesture.scale))
-            let factor = targetScale / currentScale
-            annotationTransformContainer.transform = annotationTransformContainer.transform.scaledBy(x: factor, y: factor)
+            scaleText(by: gesture.scale)
             gesture.scale = 1.0
         default:
             break
         }
+    }
+
+    func scaleText(by delta: CGFloat) {
+        let transform = annotationTransformContainer.transform
+        let currentScale = hypot(transform.a, transform.b)
+        guard currentScale > 0, delta > 0, (currentScale * delta).isFinite else { return }
+        let factor = max(Self.minTextScale / currentScale, delta)
+        annotationTransformContainer.transform = transform.scaledBy(x: factor, y: factor)
     }
 
     @objc func rotateTextAction(_ gesture: UIRotationGestureRecognizer) {

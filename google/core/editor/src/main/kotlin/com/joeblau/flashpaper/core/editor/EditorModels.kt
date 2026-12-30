@@ -175,6 +175,15 @@ data class TextOverlayState(
         editRevision: Long = this.editRevision,
     ): TextOverlayState = copy(text = newText, editRevision = editRevision)
 
+    private val validScale: Float
+        get() = if (scale.isFinite()) scale.coerceAtLeast(MIN_SCALE) else 1f
+
+    internal fun zoomedScale(factor: Float): Float {
+        val current = validScale
+        val target = current * factor
+        return if (factor > 0f && target.isFinite()) target.coerceAtLeast(MIN_SCALE) else current
+    }
+
     fun withTransform(
         deltaNormalizedX: Float = 0f,
         deltaNormalizedY: Float = 0f,
@@ -183,13 +192,12 @@ data class TextOverlayState(
     ): TextOverlayState {
         val safeDx = if (deltaNormalizedX.isFinite()) deltaNormalizedX else 0f
         val safeDy = if (deltaNormalizedY.isFinite()) deltaNormalizedY else 0f
-        val safeScaleFactor = if (scaleFactor.isFinite() && scaleFactor > 0f) scaleFactor else 1f
         val safeRotationDelta = if (rotationDeltaDegrees.isFinite()) rotationDeltaDegrees else 0f
 
         return copy(
             normalizedX = (normalizedX + safeDx).coerceIn(MIN_NORMALIZED_X, MAX_NORMALIZED_X),
             normalizedY = (normalizedY + safeDy).coerceIn(MIN_NORMALIZED_Y, MAX_NORMALIZED_Y),
-            scale = (scale * safeScaleFactor).coerceIn(MIN_SCALE, MAX_SCALE),
+            scale = zoomedScale(scaleFactor),
             rotationDegrees = normalizeRotationDegrees(rotationDegrees + safeRotationDelta),
         )
     }
@@ -205,7 +213,7 @@ data class TextOverlayState(
         } else {
             DEFAULT_NORMALIZED_Y
         },
-        scale = if (scale.isFinite()) scale.coerceIn(MIN_SCALE, MAX_SCALE) else 1f,
+        scale = validScale,
         rotationDegrees = if (rotationDegrees.isFinite()) normalizeRotationDegrees(rotationDegrees) else 0f,
         fontSizeSp = if (fontSizeSp.isFinite()) fontSizeSp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP) else CAMERA_FONT_SIZE_SP,
         maxLines = if (maxLines > 0) maxLines else Int.MAX_VALUE,
@@ -235,7 +243,6 @@ data class TextOverlayState(
         const val MAX_NORMALIZED_Y: Float = 0.92f
 
         const val MIN_SCALE: Float = 0.4f
-        const val MAX_SCALE: Float = 4.0f
 
         const val DEFAULT_EMPTY_BOX_WIDTH_DP: Float = 320f
         const val MIN_BOX_WIDTH_DP: Float = 120f

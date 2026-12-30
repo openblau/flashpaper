@@ -456,8 +456,7 @@ private fun TextOverlayCanvasContent(
                     .coerceIn(TextOverlayState.MIN_NORMALIZED_X, TextOverlayState.MAX_NORMALIZED_X)
                 val effectiveY = (currentState.normalizedY + liveDeltaNormY.floatValue)
                     .coerceIn(TextOverlayState.MIN_NORMALIZED_Y, TextOverlayState.MAX_NORMALIZED_Y)
-                val effectiveScale = (currentState.scale * liveScaleMul.floatValue)
-                    .coerceIn(TextOverlayState.MIN_SCALE, TextOverlayState.MAX_SCALE)
+                val effectiveScale = currentState.zoomedScale(liveScaleMul.floatValue)
                 val effectiveRot = currentState.rotationDegrees + liveRotationDelta.floatValue
                 translationX = (effectiveX - 0.5f) * widthPx
                 translationY = (effectiveY - 0.5f) * heightPx

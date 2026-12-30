@@ -126,7 +126,7 @@ class EditorStateAndMetricsTest {
 
         assertEquals(TextOverlayState.MAX_NORMALIZED_X, state.normalizedX, 0.0001f)
         assertEquals(TextOverlayState.MIN_NORMALIZED_Y, state.normalizedY, 0.0001f)
-        assertEquals(TextOverlayState.MAX_SCALE, state.scale, 0.0001f)
+        assertEquals(100f, state.scale, 0.0001f)
         assertEquals(-90f, state.rotationDegrees, 0.0001f)
 
         val shrunk = state.withTransform(
@@ -153,6 +153,17 @@ class EditorStateAndMetricsTest {
         assertEquals(180f, TextOverlayState.normalizeRotationDegrees(-180f), 0.0001f)
         assertEquals(180f, TextOverlayState.normalizeRotationDegrees(180f), 0.0001f)
         assertEquals(0f, TextOverlayState.normalizeRotationDegrees(360f), 0.0001f)
+    }
+
+    @Test
+    fun repeatedPinchesKeepLargeEmojiAtTheSameScaleThroughCapture() {
+        val start = TextOverlayState(text = "🟡").withTransform(scaleFactor = 4f)
+        val previewScale = start.zoomedScale(2f)
+        val enlarged = start.withTransform(scaleFactor = 2f)
+        assertEquals(8f, previewScale, 0.0001f)
+        assertEquals(previewScale, enlarged.clamped().scale, 0.0001f)
+        assertEquals(enlarged, enlarged.withTransform(scaleFactor = Float.MAX_VALUE))
+        assertEquals(2f, enlarged.withTransform(scaleFactor = 0.25f).scale, 0.0001f)
     }
 
     @Test

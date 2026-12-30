@@ -1622,6 +1622,44 @@ struct CameraFlipAnimationTests {
         #expect(text.text == "Keep this caption")
     }
 
+    @Test("Repeated pinches enlarge captions and emoji past 4× in the preview and capture", arguments: ["W", "🟡"])
+    @MainActor
+    func captionZoom(_ caption: String) throws {
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 600))
+        let overlay = CameraOverlayView()
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+        let text = try #require(overlay.descendant(TextOverlayView.self))
+        let container = try #require(text.superview)
+        text.text = caption
+        host.layoutIfNeeded()
+
+        overlay.scaleText(by: 4)
+        overlay.scaleText(by: 2)
+        #expect(container.transform.a == 8)
+        #expect(text.transform == .identity)
+
+        // At 8× the glyph extends outside the center half of the capture.
+        let watermark = try #require(overlay.captureWatermarkImage())
+        #expect(watermark.size == host.bounds.size)
+        let image = try #require(watermark.cgImage)
+        let context = try #require(CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8,
+                                             bytesPerRow: 64, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+        let pixels = try #require(context.data?.assumingMemoryBound(to: UInt8.self))
+        #expect((0..<4096).contains { $0 % 64 < 16 && pixels[$0] > 128 })
+
+        overlay.scaleText(by: .greatestFiniteMagnitude)
+        #expect(container.transform.a == 8)
+        overlay.scaleText(by: 0.01)
+        #expect(abs(container.transform.a - 0.4) < 0.001)
+    }
+
     @Test("Typing and backspacing a scaled or rotated multi-line caption never collapses or clips the textbox")
     @MainActor
     func captionMultiLineTypingDoesNotCollapse() async throws {
