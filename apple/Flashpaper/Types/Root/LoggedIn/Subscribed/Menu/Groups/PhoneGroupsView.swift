@@ -360,11 +360,6 @@ struct PhoneGroupsView: View {
                 Button { pairing = true } label: {
                     Label("Share Nearby", systemImage: "iphone.gen3.radiowaves.left.and.right")
                 }
-                if let active = members.first {
-                    Button { tap(active) } label: {
-                        Label("Send Group Tap", systemImage: "hand.tap")
-                    }
-                }
             } header: {
                 Text("Android & Cross-Platform")
             } footer: {
