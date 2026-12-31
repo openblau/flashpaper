@@ -156,7 +156,7 @@ private final class Relay {
     func settle() async {
         var quiet = 0, seen = -1
         while quiet < 8 {
-            if let index = queue.firstIndex(where: { item in phones.contains { $0.isOnline && $0.token == item.token } }) {
+            if let index = queue.firstIndex(where: { item in phones.contains { $0.isOnline && !$0.waitsForPushes && $0.token == item.token } }) {
                 let item = queue.remove(at: index)
                 await phones.first { $0.token == item.token }?.receive(route: item.route, box: item.box)
                 quiet = 0
@@ -168,6 +168,8 @@ private final class Relay {
             try? await Task.sleep(for: .milliseconds(5))
         }
     }
+
+    func losePushes(to phone: Phone) { queue.removeAll { $0.token == phone.token } }
 
     func cleanUp() { phones.forEach { $0.cleanUp() } }
 }
@@ -181,11 +183,14 @@ private final class Phone {
     var key = Curve25519.KeyAgreement.PrivateKey()
     var oldKey: Curve25519.KeyAgreement.PrivateKey?
     var isOnline = true
+    /// Pushes to this phone stay on their way, while it can still send.
+    var waitsForPushes = false
     /// How far this phone's clock for memberships and rooms has moved.
     var laterBy: TimeInterval = 0
     var owned = [(group: UUID, title: String, isShared: Bool)]()
     var cloudInvites = [UUID: Data]()
     var bridged = [(text: String, reached: Set<Data>)]()
+    private(set) var lastResult: UIBackgroundFetchResult?
     private(set) var push: PeerPush!
     private(set) var media: PhoneMedia!
     /// `GroupRooms` does not retain its `PeerPush`, which lives as long as the app.
@@ -276,7 +281,7 @@ private final class Phone {
 
     private func delete(_ id: String) { relay.blobs[id] = nil }
 
-    func receive(route: String, box: String) async { _ = await push.receive(["route": route, "box": box]) }
+    func receive(route: String, box: String) async { lastResult = await push.receive(["route": route, "box": box]) }
 
     func finishWork() async {
         await push.registration?.value
@@ -843,5 +848,95 @@ struct GroupRoomTests {
         try await anna.flash("answer", group)
         await relay.settle()
         #expect(ben.flashes == ["answer", "early Owner"] && owner.flashes == ["answer", "early Ben", "new key"])
+    }
+
+    @Test("A member whose new identity key the owner only knows from the room misses nothing")
+    func ownerMissesKeyRotation() async throws {
+        let relay = Relay()
+        defer { relay.cleanUp() }
+        let (owner, anna, ben, group) = try await groupOfThree(relay)
+        owner.turnOn()
+        await relay.settle()
+        // Also somebody who joined through the room can reach the owner directly.
+        let direct = try PeerChannel(local: owner.key, peer: ben.peer).incoming
+        #expect(relay.routes[direct] != nil)
+        relay.routes[direct] = nil
+        ben.oldKey = ben.key
+        ben.key = Curve25519.KeyAgreement.PrivateKey()
+        ben.launch()
+        await relay.settle()
+        anna.turnOff()
+        let row = try #require(owner.push.memberships().first { $0.group == group && $0.peer == anna.peer })
+        ben.waitsForPushes = true
+        try await owner.push.endMembership(row)
+        await relay.settle()
+        // Ben moves to a new inbox while this flash is on its way to the old one.
+        try await owner.flash("on its way", group)
+        await relay.settle()
+        ben.waitsForPushes = false
+        await relay.settle()
+        #expect(ben.push.rooms.state(group)?.keys.first?.epoch == 1)
+        #expect(ben.flashes == ["on its way"])
+        try await owner.flash("after removal", group)
+        await relay.settle()
+        try await ben.flash("reply", group)
+        await relay.settle()
+        #expect(ben.flashes == ["after removal", "on its way"] && owner.flashes == ["reply"])
+        try await owner.push.tapGroup(#require(owner.push.memberships().first { $0.group == group && $0.state == .member }))
+        await relay.settle()
+        #expect(ben.lastResult == .newData)
+    }
+
+    @Test("A member whose key change was never confirmed misses nothing")
+    func unconfirmedKeyRotation() async throws {
+        let relay = Relay()
+        defer { relay.cleanUp() }
+        let (owner, _, ben, group) = try await groupOfThree(relay)
+        owner.turnOn()
+        await relay.settle()
+        ben.waitsForPushes = true
+        ben.oldKey = ben.key
+        ben.key = Curve25519.KeyAgreement.PrivateKey()
+        ben.launch()
+        await relay.settle()
+        // The owner has moved to the new key, but its confirmation is lost.
+        relay.losePushes(to: ben)
+        ben.waitsForPushes = false
+        try await owner.flash("to the new key", group)
+        await relay.settle()
+        #expect(ben.flashes == ["to the new key"])
+        try await owner.push.tapGroup(#require(owner.push.memberships().first { $0.group == group && $0.peer == ben.peer }))
+        await relay.settle()
+        #expect(ben.lastResult == .newData)
+        try await ben.flash("reply", group)
+        await relay.settle()
+        #expect(owner.flashes == ["reply"])
+    }
+
+    @Test("Flashes sent halfway through a key change arrive, although some members only know the new key")
+    func halfwayThroughKeyRotation() async throws {
+        let relay = Relay()
+        defer { relay.cleanUp() }
+        let (owner, anna, ben, group) = try await groupOfThree(relay)
+        owner.turnOn()
+        await relay.settle()
+        for phone in [ben, owner] {
+            phone.oldKey = phone.key
+            phone.key = Curve25519.KeyAgreement.PrivateKey()
+            // The others learn the new key, but their confirmation does not get through yet.
+            phone.waitsForPushes = true
+            phone.launch()
+            await relay.settle()
+            try await phone.flash("halfway " + phone.name, group)
+            await relay.settle()
+        }
+        #expect(anna.flashes == ["halfway Ben", "halfway Owner"])
+        #expect(owner.flashes == ["halfway Ben"])
+        for phone in [ben, owner] { phone.waitsForPushes = false }
+        await relay.settle()
+        #expect(ben.flashes == ["halfway Owner"] && owner.flashes == ["halfway Ben"])
+        try await anna.flash("answer", group)
+        await relay.settle()
+        #expect(ben.flashes == ["answer", "halfway Owner"] && owner.flashes == ["answer", "halfway Ben"])
     }
 }

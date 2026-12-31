@@ -1315,6 +1315,16 @@ final class PeerPush: NSObject, MessagingDelegate {
         defaults.set([newPeer.pushBase64, id.uuidString, String(Int64(Date().timeIntervalSince1970))], forKey: slot)
     }
 
+    /// The key that `oldPeer` moved to, as long as it may still use the old one.
+    func successor(of oldPeer: Data) -> Data? {
+        for key in activeIdentities() {
+            let slot = "peer.rotate.ack." + key.publicKey.rawRepresentation.pushBase64 + "." + oldPeer.pushBase64
+            if let newPeer = defaults.stringArray(forKey: slot)?.first.flatMap(Data.init(pushBase64:)),
+               deliveryPeers(key).contains(newPeer) { return newPeer }
+        }
+        return nil
+    }
+
     /// Matches Android's ACK_RETRY_WINDOW_MS.
     static let ackRetryWindowSeconds: Int64 = 172_800
 

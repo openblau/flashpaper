@@ -446,6 +446,7 @@ final class GroupRooms {
         }
         guard state.isOwner, let key = push.identity() else { return }
         var dropped = state.dropped
+        var hasJoined = false
         for (id, card) in state.cards where !card.isCloud {
             if let generation = dropped[id], card.generation > generation { dropped[id] = nil }
             guard dropped[id] == nil else { continue }
@@ -464,7 +465,10 @@ final class GroupRooms {
                 row.viaLink = push.peers(key).contains(card.peer) ? known.viaLink : true
             }
             push.put(row, key: key)
+            hasJoined = true
         }
+        // The new member also needs a pairwise route, for a key rotation and for when the room is unavailable.
+        if hasJoined { push.refresh() }
         var hasLeft = false
         for (id, card) in old.cards where state.cards[id] == nil {
             hasLeft = true
@@ -692,14 +696,16 @@ final class GroupRooms {
         guard let inbox = Data(pushBase64: route),
               let envelope = state.keys.lazy.compactMap({ try? GroupRoom.Envelope.open(box, key: $0.value, inbox: inbox) }).first
         else { return .noData }
-        if !knows(envelope.sender, state.group) {
+        var sender = knownKey(of: envelope.sender, state.group)
+        if sender == nil {
             let outcome = await sync(state.group)
-            if outcome == .failed, !knows(envelope.sender, state.group) {
+            sender = knownKey(of: envelope.sender, state.group)
+            if outcome == .failed, sender == nil {
                 hold(route: route, box: box)
                 return .noData
             }
         }
-        guard knows(envelope.sender, state.group) else { return .noData }
+        guard let sender else { return .noData }
         let now = Int(Date().timeIntervalSince1970)
         for key in push.activeIdentities() {
             guard let channel = try? PeerChannel(local: key, peer: envelope.sender),
@@ -709,9 +715,15 @@ final class GroupRooms {
                 await sync(state.group)
                 return .newData
             }
-            guard hasRow(envelope.sender, state.group) || isAllowedFromMember(bytes, now: Int64(now)) else { return .noData }
+            guard hasRow(sender, state.group) || isAllowedFromMember(bytes, now: Int64(now)) else { return .noData }
+            // Right after this phone changed its key, the older one still has the membership.
+            let local = push.activeIdentities().first { identity in
+                push.rows(identity).contains {
+                    $0.group == state.group && $0.owned == state.isOwner && $0.state == .member && (!$0.owned || $0.peer == sender)
+                }
+            }
             return await push.processDecryptedPacket(
-                bytes, route: channel.incoming, box: box, key: key, peer: envelope.sender, channel: channel, now: now,
+                bytes, route: channel.incoming, box: box, key: local ?? key, peer: sender, channel: channel, now: now,
                 systemAlert: systemAlert, deliveredIdentifier: deliveredIdentifier, remoteRoute: route
             )
         }
@@ -722,7 +734,11 @@ final class GroupRooms {
         push.memberships().contains { $0.group == group && $0.peer == sender && $0.state == .member }
     }
 
-    private func knows(_ sender: Data, _ group: UUID) -> Bool { hasRow(sender, group) || reaches(sender, group: group) }
+    /// The key that this phone knows the sender by. After a key change the sender uses its old key until it hears back,
+    /// while this phone's membership may already name the new one.
+    private func knownKey(of sender: Data, _ group: UUID) -> Data? {
+        [push.successor(of: sender), sender].compactMap(\.self).first { hasRow($0, group) || reaches($0, group: group) }
+    }
 
     /// Other members cannot act as the owner: only flashes, their receipts and group taps count.
     private func isAllowedFromMember(_ bytes: Data, now: Int64) -> Bool {

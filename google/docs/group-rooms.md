@@ -82,6 +82,10 @@ Profiles, rosters and pictures still come from the owner.
    If the room cannot be read, use the cards from last time, and send to anybody who was missing once it can be read.
 3. **Receive.** If an envelope comes from an unknown key, read the room. Drop it if the key is still unknown, and keep
    it for later if the room could not be read.
+   After a key rotation the sender keeps using its old key until it receives `FPK2`. Until then a phone that already
+   moved the membership treats the old key as the new one.
+   An envelope to a phone's new key does not end that phone's own key rotation, because its sender may know the key only
+   from the card. Only `FPK2` or a packet on the pairwise route does.
 4. **Forward.** The owner's phone forwards between two members only when one of them has no card. It reads the room
    before it decides, and offers no room to a member whose flash it still has to forward.
 5. **Remove.** The owner drops the card and replaces the key in one request. `410` tells a phone it was removed.
