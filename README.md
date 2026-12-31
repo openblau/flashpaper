@@ -31,11 +31,11 @@ Flashpaper uses a zero-media-relay architecture where users store encrypted phot
 - **iPhone ↔ iPhone**: Native Apple CloudKit (`CKShare`) in **My Groups → Share via iCloud** or **Edit Group → Invite iPhone (iCloud)**. No Google account is required.
 - **Android & Mixed iPhone ↔ Android**: Open a group you own in **My Groups** or tap its pencil and choose **Invite Link** / **Invite Android**. Each single-use link works once on iPhone or Android and expires after 24 hours. iPhone users do not need a Google account.
 
-The recipient opens the link on their phone, taps **Open in Flashpaper** if shown, checks the group name and taps **Join Group**. Both phones need the updated app. Open Flashpaper on the owner’s phone to finish confirming the new member. Check **My Groups** for the result.
+The recipient opens the link on their phone, taps **Open in Flashpaper** if shown, checks the group name and taps **Join Group**. They are a member at once: they can send to everyone in the group and get everyone’s flashes, even while the owner’s phone is off. The phones find each other through a [group room](google/docs/group-rooms.md). If a phone still has an older app, the owner’s phone confirms the join and forwards flashes to and from that phone.
 
 In **My Groups**, open a group you own and choose nearby sharing. The other person opens **Tap to Pair → Join Group**. Compare codes, then choose **Codes Match** on both phones. The recipient can join immediately or tap **Join** on the invitation in **My Groups**. To invite a phone you’ve already paired, open the group and choose **Invite a Paired Phone**. Invitations expire after 24 hours. Open Flashpaper on both phones and use **Retry** if confirmation stalls.
 
-Repeat for each phone or group. Joining keeps all existing memberships. An owner can use the menu next to a paired member or pending invitation to remove that person or cancel the invitation. Members can open the group and choose **Leave Group**. These changes only affect that group. For iCloud participants on iPhone, use **Share via iCloud** / **Manage iCloud Members** in the group. A group tap travels through the owner’s phone to the confirmed phones in that group. Each hop uses a separate encrypted packet.
+Repeat for each phone or group. Joining keeps all existing memberships. An owner can use the menu next to a paired member or pending invitation to remove that person or cancel the invitation. Members can open the group and choose **Leave Group**. These changes only affect that group. For iCloud participants on iPhone, use **Share via iCloud** / **Manage iCloud Members** in the group. A group tap goes straight to every phone in the group, and through the owner’s phone to phones with an older app. Each recipient gets a separate encrypted packet.
 
 Once confirmed, the group appears in the camera grid. Tap for a photo or hold for a video. In paired groups, iPhone stores encrypted assets in the sender’s private iCloud database and shares each file through a read-only CKShare. Apple may reveal the sender’s name and email to anyone with that share link. Android sends encrypted assets through Google Drive. Anyone with the storage link can download ciphertext. The app sends the key inside an encrypted peer message. Files are limited to 64 MiB. The sender attempts deletion after all receipts arrive or when it next checks for expired files after 24 hours. See [paired group setup and verification](google/docs/paired-notifications.md).
 
@@ -98,6 +98,7 @@ The following fields belong to the `iCloud.com.joeblau.flashpaper` container. In
 | `PublicKey` | `videoEnvelopeVersion` (Int64) | Public |
 | `VideoEnvelope` | `videoManifest` (Bytes), `manifestSignature` (Bytes), `ciphertext` (Asset) | Group zone, parented to the group |
 | `VideoReceipt` | `videoReference` (Reference) | Same zone, parented to the envelope |
+| `Group` | `room` (Encrypted Bytes) | Group zone. iCloud members use it to reach the group’s [Android and link members](google/docs/group-rooms.md) without the owner’s phone |
 
 Before TestFlight distribution, verify these fields in development and [deploy the schema to production](https://developer.apple.com/documentation/cloudkit/deploying-an-icloud-container-s-schema). Updated apps advertise support during key synchronization.
 

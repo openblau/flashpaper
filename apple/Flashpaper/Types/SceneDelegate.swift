@@ -207,7 +207,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                     let result: String
                     do {
                         try await PeerPush.shared.joinLink(text)
-                        result = "Check My Groups for confirmation from the owner’s phone."
+                        let hasJoined = PeerPush.shared.memberships().contains {
+                            !$0.owned && $0.group == link?.offer.group && $0.state == .member
+                        }
+                        result = hasJoined ? "You’re in. Open the camera to send a flash to everyone."
+                            : "Check My Groups for confirmation from the owner’s phone."
                     } catch {
                         result = "Couldn’t join. Check your connection or ask for a fresh link."
                     }
