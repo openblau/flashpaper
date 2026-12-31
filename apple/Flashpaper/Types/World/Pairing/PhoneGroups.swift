@@ -812,6 +812,7 @@ extension PeerPush {
     }
 
     func tapGroup(_ row: PhoneMembership) async throws {
+        await rooms.freshen(row.group)
         let active = memberships()
         guard active.contains(row), row.state == .member, let key = localKey(for: row) else { throw PushError.invalid }
         if !row.owned {

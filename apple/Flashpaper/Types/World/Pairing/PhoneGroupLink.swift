@@ -391,6 +391,8 @@ extension PeerPush {
         } catch is CancellationError {
             throw CancellationError()
         } catch PushError.rejected(404) {
+            // The room may have admitted this phone and deleted the route while its replies got lost.
+            if await rooms.join(link) { return }
             // Definitive pre-delivery 404 means link.route was revoked or already claimed (F178).
             clearPendingLinkJoin(for: waiting, key: key)
             if old != waiting {

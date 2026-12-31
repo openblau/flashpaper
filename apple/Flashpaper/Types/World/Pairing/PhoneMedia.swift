@@ -126,6 +126,12 @@ nonisolated struct PeerDriveMedia: Codable, Equatable, Sendable {
 
     var blobAAD: Data { Self.blobAAD(group: group, type: type, id: id, size: size) }
 
+    /// The same flash for another member.
+    func addressed(to row: PhoneMembership) -> Self {
+        Self(type: type, group: group, generation: row.generation, toOwner: row.sendsToOwner, id: id, sent: sent, size: size,
+             contentKey: contentKey, fileID: fileID, senderName: senderName)
+    }
+
     func encode() throws -> Data {
         let fileBytes = Data(fileID.utf8)
         let cleanSender = PeerDriveInfo.clampUTF8(FlashPreview(sender: senderName, type: type).sender, limit: 64)
@@ -555,6 +561,11 @@ private nonisolated struct PendingOutboundPointer: Codable, Equatable, Sendable 
     var peer: Data
     let pointer: PeerDriveMedia
     var createdAtMS: Int64
+    /// For `room`: everybody this flash was sent to while the group's room could not be read.
+    var known: [Data]? = nil
+
+    /// Stands for members who may have joined before a flash was sent without a look at the room.
+    static let room = Data("room".utf8)
 }
 
 /// Encrypted delivery engine for cross-platform (iPhone ↔ Android) paired groups.
@@ -1018,7 +1029,9 @@ final class PhoneMedia {
                 await deleteDelivery(fileID, account: account)
                 throw CloudKitSyncError.remoteIdentityChanged
             }
-            if payload.toEveryone { await push.rooms.freshen(groupID) }
+            // Without an answer from the room, somebody who just joined may be missing here.
+            var mayHaveMissedMembers = false
+            if payload.toEveryone { mayHaveMissedMembers = await push.rooms.freshen(groupID) == .failed }
             let currentMembers = push.mediaRows()
             let activeTargets = payload.toEveryone
                 ? currentMembers.filter { $0.group == groupID && $0.state == .member && $0.owned == groupTargets[0].owned }
@@ -1032,7 +1045,8 @@ final class PhoneMedia {
             // Always stamp TrackedDriveUpload.createdAtMS from local upload time, never a stale forwarded sent (F176).
             let uploadNow = nowMS()
             let pointerSent = sent ?? uploadNow
-            let peerKeys = Set(activeTargets.map { $0.peer.pushBase64 })
+            var peerKeys = Set(activeTargets.map { $0.peer.pushBase64 })
+            if mayHaveMissedMembers { peerKeys.insert(PendingOutboundPointer.room.pushBase64) }
             recordTrackedUpload(
                 TrackedDriveUpload(
                     transferID: transferID,
@@ -1156,6 +1170,15 @@ final class PhoneMedia {
                 throw PeerDriveError.deliveryFailed
             }
 
+            if mayHaveMissedMembers {
+                let pointer = PeerDriveMedia(
+                    type: payload.type, group: groupID, generation: activeTargets[0].generation, toOwner: activeTargets[0].sendsToOwner,
+                    id: transferID, sent: pointerSent, size: payload.bytes.count, contentKey: sealed.key, fileID: fileID,
+                    senderName: payload.sender ?? ""
+                )
+                retryablePointers.append(PendingOutboundPointer(fileID: fileID, peer: PendingOutboundPointer.room, pointer: pointer,
+                                                                createdAtMS: uploadNow, known: activeTargets.map(\.peer)))
+            }
             if !retryablePointers.isEmpty {
                 enqueueOutboundPointers(retryablePointers, account: account)
                 Task { [weak self] in
@@ -1286,10 +1309,41 @@ final class PhoneMedia {
 
     // MARK: - Private Download, Forwarding & Retry
 
+    /// Queues a flash for members it missed because the room could not be read when it was sent.
+    private func addMissedMembers(_ item: PendingOutboundPointer, account: String) async {
+        guard await push.rooms.freshen(item.pointer.group) != .failed, resolvedAccount() == account else { return }
+        let known = item.known ?? []
+        let missed = push.mediaRows().filter {
+            $0.group == item.pointer.group && $0.state == .member && ($0.owned || $0.isDirect == true) && !known.contains($0.peer)
+        }
+        var uploads = loadTrackedUploads(account: account)
+        if let index = uploads.firstIndex(where: { $0.fileID == item.fileID }) {
+            uploads[index].pendingPeers.formUnion(missed.map(\.peer.pushBase64))
+            saveTrackedUploads(uploads, account: account)
+            enqueueOutboundPointers(missed.map {
+                PendingOutboundPointer(fileID: item.fileID, peer: $0.peer, pointer: item.pointer.addressed(to: $0), createdAtMS: item.createdAtMS)
+            }, account: account)
+        }
+        removeOutboundPointer(fileID: item.fileID, peer: item.peer, account: account)
+        removePendingPeers([item.peer.pushBase64], fromFileID: item.fileID, account: account)
+    }
+
+    /// True while a member's flash for the rest of an owned group is still waiting on this phone.
+    func isForwarding(_ group: UUID) -> Bool {
+        loadPendingMedia(account: resolvedAccount()).contains { $0.pointer.toOwner && $0.pointer.group == group }
+    }
+
     private func retryPendingOutboundPointers(account: String, generation: UInt64) async {
         let now = nowMS()
         let cutoff = now - PeerDriveMedia.dayMS
-        let pending = loadOutboundPointers(account: account)
+        for item in loadOutboundPointers(account: account) where item.peer == PendingOutboundPointer.room && item.createdAtMS >= cutoff {
+            guard !Task.isCancelled, syncGeneration == generation, resolvedAccount() == account else { return }
+            await addMissedMembers(item, account: account)
+        }
+        // A flash whose room still cannot be read waits for the next pass, until it is too old.
+        let pending = loadOutboundPointers(account: account).filter {
+            $0.peer != PendingOutboundPointer.room || min($0.createdAtMS, now) < cutoff
+        }
         guard !pending.isEmpty else { return }
 
         for item in pending {
@@ -1458,6 +1512,8 @@ final class PhoneMedia {
             // Owner-to-member forwarding (both cross-platform peers AND native CloudKit recipients)
             // MUST succeed before marking seen, deleting pendingMedia, and sending FPD2 ACK (F022, F045, F081).
             if postSender.owned {
+                // Finds people who joined while this phone was off, and whether the sender reached them itself.
+                if !mutableItem.forwardedToPeers { await push.rooms.freshen(pointer.group) }
                 try Task.checkCancellation()
                 guard resolvedAccount() == account else { return }
                 let currentMembers = push.memberships()

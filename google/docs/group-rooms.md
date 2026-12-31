@@ -79,12 +79,15 @@ Profiles, rosters and pictures still come from the owner.
    and keep retrying the room while the join is pending. On success the membership is confirmed at once: register the
    inbox, write the card, send `FPG1` join to the owner and `FPH1` joined to the others.
 2. **Send.** Read the room, waiting at most a few seconds, then send to the owner's membership and every other card.
-   If the room cannot be read, use the cards from last time.
+   If the room cannot be read, use the cards from last time, and send to anybody who was missing once it can be read.
 3. **Receive.** If an envelope comes from an unknown key, read the room. Drop it if the key is still unknown, and keep
    it for later if the room could not be read.
-4. **Forward.** The owner's phone forwards between two members only when one of them has no card.
+4. **Forward.** The owner's phone forwards between two members only when one of them has no card. It reads the room
+   before it decides, and offers no room to a member whose flash it still has to forward.
 5. **Remove.** The owner drops the card and replaces the key in one request. `410` tells a phone it was removed.
-   `404` means that the room is gone, and the phone falls back to the owner's phone until a new offer arrives.
+   `404` means that the room is gone, and the phone falls back to the owner's phone until a new offer arrives. The same
+   goes for `410` when a phone has not read the room for 59 days, because the relay forgets a room after 60. The owner
+   opens such a room again with a key and a standing secret that nobody has seen.
 6. **One link, one phone.** Joining through the room deletes the link's push route, and redeeming the push route
    revokes the room invitation. The owner's phone forgets a link as soon as it finds the card that used it, and does
    not register the push routes of its links again before it has read the room.

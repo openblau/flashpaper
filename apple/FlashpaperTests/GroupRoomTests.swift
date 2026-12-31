@@ -181,6 +181,8 @@ private final class Phone {
     var key = Curve25519.KeyAgreement.PrivateKey()
     var oldKey: Curve25519.KeyAgreement.PrivateKey?
     var isOnline = true
+    /// How far this phone's clock for memberships and rooms has moved.
+    var laterBy: TimeInterval = 0
     var owned = [(group: UUID, title: String, isShared: Bool)]()
     var cloudInvites = [UUID: Data]()
     var bridged = [(text: String, reached: Set<Data>)]()
@@ -228,6 +230,7 @@ private final class Phone {
         )
         push.profiles = PhoneProfileCache(directory: scratch.appendingPathComponent("profiles"))
         push.requestBudget = 10_000
+        push.membershipClock = { [unowned self] in Date(timeIntervalSinceNow: laterBy) }
         push.joinRetryDelays = []
         push.rooms.name = { [unowned self] in name }
         push.rooms.ownedGroups = { [unowned self] in owned }
@@ -548,6 +551,83 @@ struct GroupRoomTests {
         #expect(anna.flashes == ["early"])
     }
 
+    @Test("Somebody who joined while the room could not be read gets the flash later")
+    func missedMember() async throws {
+        let relay = Relay()
+        defer { relay.cleanUp() }
+        let (_, anna, ben, group) = try await groupOfThree(relay)
+        relay.beforeRoom = { _ in throw URLError(.timedOut) }
+        try await anna.flash("for everyone", group)
+        #expect(relay.uploads == 1 && ben.flashes.isEmpty)
+        relay.beforeRoom = { _ in }
+        anna.media.refresh()
+        await relay.settle()
+        #expect(ben.flashes == ["for everyone"])
+        #expect(relay.uploads == 1)
+    }
+
+    @Test("An expired room is opened again with a new key, and nobody loses the group")
+    func expiredRoom() async throws {
+        let relay = Relay()
+        defer { relay.cleanUp() }
+        let (owner, anna, ben, group) = try await groupOfThree(relay)
+        owner.turnOn()
+        await relay.settle()
+        let oldKeys = try #require(owner.push.rooms.state(group)).keys
+        relay.rooms = [:]
+        relay.invites = [:]
+        for phone in relay.phones { phone.laterBy = 61 * 86400 }
+        for phone in relay.phones {
+            phone.launch()
+            await relay.settle()
+        }
+        let state = try #require(owner.push.rooms.state(group))
+        #expect(relay.rooms.count == 1 && state.keys.allSatisfy { key in !oldKeys.contains { $0.value == key.value } })
+        #expect(anna.row(group)?.state == .member && ben.row(group)?.state == .member)
+        owner.turnOff()
+        try await anna.flash("still together", group)
+        await relay.settle()
+        #expect(ben.flashes == ["still together"])
+    }
+
+    @Test("A phone that leaves without a connection takes its card back later")
+    func leavingOffline() async throws {
+        let relay = Relay()
+        defer { relay.cleanUp() }
+        let (_, anna, ben, group) = try await groupOfThree(relay)
+        await relay.settle()
+        ben.turnOff()
+        try? await ben.push.endMembership(#require(ben.row(group)))
+        await ben.finishWork()
+        #expect(relay.rooms.values.first?.cards.count == 3)
+        ben.turnOn()
+        await relay.settle()
+        #expect(relay.rooms.values.first?.cards.count == 2)
+        #expect(ben.push.rooms.state(group) == nil && ben.members(group).isEmpty)
+        await anna.push.rooms.sync(group)
+        #expect(anna.members(group) == ["Owner"])
+    }
+
+    @Test("A link that an older app used is closed for everyone else, even if the relay was away")
+    func olderAppUsesLink() async throws {
+        let relay = Relay()
+        defer { relay.cleanUp() }
+        let owner = try Phone("Owner", relay), old = try Phone("Old", relay, hasRooms: false), eve = try Phone("Eve", relay)
+        let group = owner.own("Trip")
+        Current.cloudKitGroupsSubject.send([CKRecord(recordType: .group, recordID: .init(recordName: group.uuidString))])
+        defer { Current.cloudKitGroupsSubject.send(nil) }
+        let link = try await owner.link(group)
+        relay.beforeRoom = { if $0.action == "revoke" { throw URLError(.timedOut) } }
+        try await old.join(link)
+        await relay.settle()
+        #expect(owner.members(group) == ["Old"])
+        relay.beforeRoom = { _ in }
+        owner.launch()
+        await relay.settle()
+        await #expect(throws: PushError.self) { try await eve.join(link) }
+        #expect(eve.row(group) == nil && owner.members(group) == ["Old"])
+    }
+
     @Test("A removed member can neither read nor reach the group, and the others keep working")
     func removal() async throws {
         let relay = Relay()
@@ -746,17 +826,22 @@ struct GroupRoomTests {
         for phone in [ben, owner] {
             phone.oldKey = phone.key
             phone.key = Curve25519.KeyAgreement.PrivateKey()
+            // Nobody knows the new key yet, and the card still names the old one.
+            try await phone.flash("early " + phone.name, group)
+            await relay.settle()
             phone.launch()
             await relay.settle()
         }
+        #expect(anna.flashes == ["early Ben", "early Owner"])
+        #expect(ben.flashes == ["early Owner"] && owner.flashes == ["early Ben"])
         #expect(relay.rooms.count == 1)
         #expect(anna.members(group) == ["Owner", "Ben"])
         #expect(ben.members(group) == ["Owner", "Anna"])
         try await ben.flash("new key", group)
         await relay.settle()
-        #expect(anna.flashes == ["new key"] && owner.flashes == ["new key"])
+        #expect(anna.flashes == ["early Ben", "early Owner", "new key"] && owner.flashes == ["early Ben", "new key"])
         try await anna.flash("answer", group)
         await relay.settle()
-        #expect(ben.flashes == ["answer"] && owner.flashes == ["answer", "new key"])
+        #expect(ben.flashes == ["answer", "early Owner"] && owner.flashes == ["answer", "early Ben", "new key"])
     }
 }

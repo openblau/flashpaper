@@ -50,20 +50,27 @@ final class GroupRooms {
         var keys: [Key]
         var inboxes: [Inbox]
         var version = 0
+        var readAt: Int64 = 0
         var cards = [String: GroupRoom.Card]()
         var ownerCard: String?
         var published: GroupRoom.Card?
 
+        /// This phone left the room or deleted the group. The relay is told until it answers.
+        var closing = false
+
         // The rest is only used by the owner.
+        /// The relay has forgotten the room, so it has to be opened again.
+        var isLost = false
         /// Cards that no key opens, with the time they appeared.
         var unreadable = [String: Int64]()
         /// Removed cards by the newest generation that was removed. They never come back as members.
         var dropped = [String: Int64]()
         var needsNewKey = false
         var issued = [String: Issue]()
+        /// Invitations of links that were used in the older way and must not admit a second phone.
+        var used = [String]()
         var offers = [String: Int64]()
         var cloudEpoch: UInt32?
-        var closing = false
     }
 
     enum Outcome { case current, gone, removed, failed }
@@ -73,6 +80,7 @@ final class GroupRooms {
     private static let cloudTagPrefix = "peer.rooms.record."
     private static let endpoint = URL(string: "https://us-central1-flashpaper-app.cloudfunctions.net/peerRoom")!
     private static let dayMS: Int64 = 86_400_000
+    private static let roomLifetimeMS = 60 * dayMS
 
     private unowned let push: PeerPush
     private let transport: Transport?
@@ -84,6 +92,7 @@ final class GroupRooms {
     private var opening = [UUID: Task<State?, Never>]()
     private var openRetry = [UUID: ContinuousClock.Instant]()
     private var cloudRetry = [UUID: ContinuousClock.Instant]()
+    private var closings = [UUID: Task<Void, Never>]()
     private var refreshing: Task<Void, Never>?
     private var refreshAgain = false
     private var recentRequests = [ContinuousClock.Instant]()
@@ -132,6 +141,8 @@ final class GroupRooms {
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200: return try JSONDecoder().decode(RoomReply.self, from: data)
         case 204: return nil
+        // The relay's own errors are empty. A page means that the function does not exist.
+        case 404 where !data.isEmpty: throw PushError.rejected(503)
         case let status: throw PushError.rejected(status)
         }
     }
@@ -144,17 +155,18 @@ final class GroupRooms {
         return try await request(body)
     }
 
-    private func patiently(_ work: @escaping @MainActor () async -> Void) async {
+    /// Returns nil when the work takes too long. It still finishes in the background.
+    private func patiently<Value: Sendable>(_ work: @escaping @MainActor () async -> Value) async -> Value? {
         let limit = patience
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Value?, Never>) in
             var isDone = false
-            func finish() {
+            func finish(_ value: Value?) {
                 guard !isDone else { return }
                 isDone = true
-                continuation.resume()
+                continuation.resume(returning: value)
             }
-            Task { @MainActor in await work(); finish() }
-            Task { @MainActor in try? await Task.sleep(for: limit); finish() }
+            Task { @MainActor in await finish(work()) }
+            Task { @MainActor in try? await Task.sleep(for: limit); finish(nil) }
         }
     }
 
@@ -265,8 +277,21 @@ final class GroupRooms {
         }
     }
 
+    /// A card names its phone's newest key, which a stored membership only learns after the key rotation.
     private func card(for peer: Data, in state: State) -> GroupRoom.Card? {
-        state.cards.first { id, card in card.peer == peer && card.isReachable && !isDropped(id, card, in: state) }?.value
+        let reachable = state.cards.filter { id, card in card.isReachable && !isDropped(id, card, in: state) }
+        if let card = reachable.values.first(where: { $0.peer == peer }) { return card }
+        guard let row = push.memberships().first(where: {
+            $0.group == state.group && $0.owned == state.isOwner && $0.peer == peer && $0.state == .member
+        }) else { return nil }
+        return state.isOwner ? reachable.values.first { $0.generation == row.generation && !$0.isCloud }
+            : state.ownerCard.flatMap { reachable[$0] }
+    }
+
+    /// The key that the peer knows this phone by, which is not the newest one right after a rotation.
+    private func identity(for peer: Data, in state: State) -> Curve25519.KeyAgreement.PrivateKey? {
+        if push.activeIdentities().contains(where: { push.deliveryPeers($0).contains(peer) }) { return push.localKey(for: peer) }
+        return push.activeIdentities().first { $0.publicKey.rawRepresentation == state.published?.peer } ?? push.identity()
     }
 
     func reaches(_ peer: Data, group: UUID) -> Bool { state(group).flatMap { card(for: peer, in: $0) } != nil }
@@ -303,37 +328,56 @@ final class GroupRooms {
         return outcome
     }
 
-    /// Before sending: looks for people who joined since the last read, but never waits long.
-    func freshen(_ group: UUID) async {
-        guard state(group) != nil else { return }
-        await patiently { await self.sync(group) }
+    /// Before sending: looks for people who joined since the last read, but never waits long. Returns nil without a room.
+    @discardableResult
+    func freshen(_ group: UUID, unlessReadWithin age: Duration = .zero) async -> Outcome? {
+        guard state(group) != nil else { return nil }
+        if let read = lastRead[group], ContinuousClock.now - read < age { return .current }
+        return await patiently { await self.sync(group) } ?? .failed
     }
 
     private func read(_ group: UUID) async -> Outcome {
-        guard let state = state(group) else { return .gone }
+        guard let state = state(group), !state.isLost else { return .gone }
         do {
             let reply = try await request(.init(action: "read", room: state.room.pushBase64, card: state.card, owner: state.credential,
                                                 version: state.version == 0 ? nil : state.version))
             guard var latest = self.state(group), latest.room == state.room else { return .gone }
             lastRead[group] = .now
-            guard let reply else { return .current }
             let old = latest
-            absorb(reply, into: &latest)
+            if nowMS - latest.readAt > Self.dayMS { latest.readAt = nowMS }
+            if let reply { absorb(reply, into: &latest) }
             if latest != old { save(latest) }
-            settle(from: old, to: latest)
+            if reply != nil { settle(from: old, to: latest) }
             return .current
-        } catch PushError.rejected(410) {
+        } catch PushError.rejected(410) where !state.isOwner && nowMS - state.readAt < Self.roomLifetimeMS - Self.dayMS {
             removed(state)
             return .removed
-        } catch PushError.rejected(404) {
-            // The room expired or was closed. The owner's phone carries the group until it offers a new one.
-            retire(state)
-            push.defaults.removeObject(forKey: Self.cloudTagPrefix + group.uuidString)
-            if state.isOwner { refresh() }
+        } catch PushError.rejected(404), PushError.rejected(410) {
+            // The room expired, and the owner may have opened a new one without this phone.
+            lost(state)
             return .gone
         } catch {
             return .failed
         }
+    }
+
+    /// The owner's phone carries the group until the room is open again and it has offered it to everybody.
+    private func lost(_ state: State) {
+        guard state.isOwner else {
+            push.defaults.removeObject(forKey: Self.cloudTagPrefix + state.group.uuidString)
+            return retire(state)
+        }
+        update(state.group, room: state.room) {
+            $0.version = 0
+            $0.cards = [:]
+            $0.unreadable = [:]
+            $0.issued = [:]
+            $0.offers = [:]
+            $0.published = nil
+            $0.cloudEpoch = nil
+            $0.isLost = true
+        }
+        Task { await self.maintain(state.group) }
     }
 
     private func absorb(_ reply: RoomReply, into state: inout State) {
@@ -490,6 +534,8 @@ final class GroupRooms {
 
     private func join(secret: Data, group: UUID, title: String, owner: Data, generation: Int64,
                       userRecordName: String? = nil) async -> State? {
+        // Leaving and joining again use the same card, so an earlier leave must not remove the new one.
+        await closings[group]?.value
         guard isAvailable, let key = push.identity() else { return nil }
         let local = key.publicKey.rawRepresentation
         let secrets = GroupRoom.Secrets(key, group: group, owner: owner)
@@ -510,6 +556,7 @@ final class GroupRooms {
                               generation: generation, local: local,
                               keys: [Key(epoch: grant.epoch, value: grant.key)], inboxes: [inbox])
             if let userRecordName { state.iCloudTag = GroupRoom.iCloudTag(userRecordName, room: grant.room) }
+            state.readAt = nowMS
             absorb(reply, into: &state)
             save(state)
             lastRead[group] = .now
@@ -584,26 +631,34 @@ final class GroupRooms {
         Task { await self.maintain(group) }
     }
 
-    private func leave(_ state: State) {
-        retire(state)
-        Task {
-            _ = try? await persistentRequest(.init(action: "leave", room: state.room.pushBase64, card: state.card, owner: state.credential))
-        }
+    func groupDeleted(_ group: UUID) {
+        if let state = state(group), state.isOwner { leave(state) }
     }
 
-    func groupDeleted(_ group: UUID) {
-        guard var state = state(group), state.isOwner else { return }
+    private func leave(_ state: State) {
+        var state = state
         state.closing = true
         save(state)
         for inbox in state.inboxes { Task { await push.revokeInbox(inbox.route, owner: inbox.credential) } }
-        Task { await close(state) }
+        push.groupChanges.send()
+        _ = close(state)
     }
 
-    private func close(_ state: State) async {
-        do { _ = try await persistentRequest(.init(action: "close", room: state.room.pushBase64, admin: state.admin)) }
-        catch PushError.rejected(403), PushError.rejected(404) {}
-        catch { return }
-        forget(state)
+    /// Takes this phone's card out of the room, or closes the owner's room for everybody.
+    private func close(_ state: State) -> Task<Void, Never> {
+        if let running = closings[state.group] { return running }
+        let task = Task {
+            defer { closings[state.group] = nil }
+            do {
+                _ = try await persistentRequest(state.isOwner
+                    ? .init(action: "close", room: state.room.pushBase64, admin: state.admin)
+                    : .init(action: "leave", room: state.room.pushBase64, card: state.card, owner: state.credential))
+            } catch PushError.rejected(403), PushError.rejected(404), PushError.rejected(410) {
+            } catch { return }
+            forget(state)
+        }
+        closings[state.group] = task
+        return task
     }
 
     // MARK: - Sending
@@ -613,7 +668,7 @@ final class GroupRooms {
         for isRetry in [false, true] {
             guard let state = state(group), let card = card(for: peer, in: state),
                   let key = state.keys.first(where: { $0.epoch == card.epoch }),
-                  let local = push.localKey(for: peer) else { return false }
+                  let local = identity(for: peer, in: state) else { return false }
             let channel = try PeerChannel(local: local, peer: peer)
             let box = try GroupRoom.Envelope(sender: local.publicKey.rawRepresentation, box: channel.sealBytes(packet))
                 .seal(key.value, inbox: card.inbox)
@@ -711,11 +766,11 @@ final class GroupRooms {
 
     func waitForTesting() async {
         while let task = refreshing { await task.value }
-        while !maintaining.isEmpty || !reads.isEmpty { try? await Task.sleep(for: .milliseconds(2)) }
+        while !maintaining.isEmpty || !reads.isEmpty || !closings.isEmpty { try? await Task.sleep(for: .milliseconds(2)) }
     }
 
     private func refreshOnce() async {
-        for state in states() where state.closing { await close(state) }
+        for state in states() where state.closing { await close(state).value }
         for key in push.activeIdentities() {
             for row in push.rows(key) where !row.owned && row.state == .joining && row.viaLink == true && !row.expired(nowMS) {
                 if let link = push.pendingLink(for: row, key: key) { _ = await join(link) }
@@ -761,16 +816,40 @@ final class GroupRooms {
               let inbox = makeInbox(0, group: group, owner: key.publicKey.rawRepresentation) else { throw PushError.unavailable }
         let owner = key.publicKey.rawRepresentation
         let secrets = GroupRoom.Secrets(key, group: group, owner: owner)
-        var state = State(group: group, title: title, owner: owner, isOwner: true, isCloud: false, room: secrets.room,
-                          admin: secrets.admin, card: secrets.card, credential: secrets.credential, generation: 1, local: owner,
-                          keys: [Key(epoch: 0, value: secrets.roomKey(0))], inboxes: [inbox])
-        try await push.registerInbox(inbox.route, owner: inbox.credential)
+        return try await open(State(
+            group: group, title: title, owner: owner, isOwner: true, isCloud: false, room: secrets.room,
+            admin: secrets.admin, card: secrets.card, credential: secrets.credential, generation: 1, local: owner,
+            keys: [Key(epoch: 0, value: secrets.roomKey(0))], inboxes: [inbox]
+        ))
+    }
+
+    /// The new room must not start with a key or a standing secret that removed phones know.
+    private func reopen(_ state: State) async throws {
+        let epoch = state.keys[0].epoch + 1
+        guard let key = push.identity(), let inbox = makeInbox(epoch, group: state.group, owner: state.owner) else { return }
+        let old = state
+        var state = state
+        state.local = key.publicKey.rawRepresentation
+        state.keys = [Key(epoch: epoch, value: GroupRoom.Secrets(key, group: state.group, owner: state.owner).roomKey(epoch))]
+        state.inboxes = [inbox] + state.inboxes.prefix(1)
+        state.isLost = false
+        // Changing the key once more leaves the owner's own copy of it with the relay.
+        state.needsNewKey = true
+        _ = try await open(state)
+        if old.local != state.local { push.removeCredential(for: slot(old)) }
+    }
+
+    private func open(_ new: State) async throws -> State {
+        var state = new
+        let group = state.group, owner = state.local
+        try await push.registerInbox(state.inboxes[0].route, owner: state.inboxes[0].credential)
         let card = ownCard(state, peer: owner)
         guard let reply = try await persistentRequest(.init(
             action: "open", room: state.room.pushBase64, admin: state.admin, card: state.card, owner: state.credential,
             box: card.seal(state.keys[0].value, id: state.card)
         )), push.identity()?.publicKey.rawRepresentation == owner else { throw PushError.unavailable }
         state.published = card
+        state.readAt = nowMS
         let empty = state
         // After a reinstall the room already exists, possibly with a newer key.
         absorb(reply, into: &state)
@@ -794,6 +873,7 @@ final class GroupRooms {
         repeat {
             maintainAgain.remove(group)
             do {
+                if let state = state(group), state.isLost { try await reopen(state) }
                 try await publish(group)
                 try await changeKeyIfNeeded(group)
                 try await issueInvitations(group)
@@ -892,6 +972,10 @@ final class GroupRooms {
 
     private func issueInvitations(_ group: UUID) async throws {
         guard let state = state(group), state.isOwner, let secret = standing(state, state.keys[0].epoch) else { return }
+        for id in state.used {
+            _ = try await request(.init(action: "revoke", room: state.room.pushBase64, admin: state.admin, invite: id))
+            update(group, room: state.room) { $0.used.removeAll { $0 == id } }
+        }
         try await issue(secret, route: nil, state)
         for link in push.storedLinks(for: group) { try await issue(link.bytes, route: link.route, state) }
         // People who were removed know the previous standing secret.
@@ -917,7 +1001,9 @@ final class GroupRooms {
     /// Members who joined before this phone had rooms, or through the older request, get an offer once a day.
     private func offerRoom(_ group: UUID) async throws {
         guard let state = state(group), state.isOwner, let secret = standing(state, state.keys[0].epoch),
-              state.issued[GroupRoom.Invitation(secret: secret).id]?.epoch == state.keys[0].epoch else { return }
+              state.issued[GroupRoom.Invitation(secret: secret).id]?.epoch == state.keys[0].epoch,
+              // What they sent is still waiting to be forwarded, which stops as soon as they have a card.
+              push.resolvedMedia?.isForwarding(group) != true else { return }
         for row in push.memberships() where row.owned && row.group == group && row.state == .member
             && !state.cards.values.contains(where: { $0.peer == row.peer || $0.generation == row.generation }) {
             let peer = row.peer.pushBase64
@@ -936,7 +1022,7 @@ final class GroupRooms {
 
     /// Makes a new link usable while this phone is off. Without a room the link still works the older way.
     func prepare(_ link: PhoneGroupLink) async {
-        await patiently {
+        _ = await patiently {
             guard let state = await self.ensure(link.offer.group, title: link.offer.title) else { return }
             try? await self.issue(link.bytes, route: link.route, state)
         }
@@ -946,11 +1032,11 @@ final class GroupRooms {
     func linkUsed(_ link: PhoneGroupLink) {
         guard let state = state(link.offer.group), state.isOwner else { return }
         let id = GroupRoom.Invitation(secret: link.bytes).id
-        update(state.group, room: state.room) { $0.issued[id] = nil }
-        Task {
-            _ = try? await persistentRequest(.init(action: "revoke", room: state.room.pushBase64, admin: state.admin, invite: id))
-            await self.maintain(state.group)
+        update(state.group, room: state.room) {
+            $0.issued[id] = nil
+            $0.used.append(id)
         }
+        Task { await self.maintain(state.group) }
     }
 
     // MARK: - iCloud

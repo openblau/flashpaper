@@ -1479,6 +1479,7 @@ extension CKContainer {
                     return true
                 }
                 let createdAtMS = Int64((record.creationDate ?? Date()).timeIntervalSince1970 * 1000)
+                await PeerPush.shared.rooms.freshen(groupUUID, unlessReadWithin: .seconds(5))
                 let phoneTargets = await MainActor.run {
                     let rooms = PeerPush.shared.rooms
                     let isDirectSender = rooms.reachesCloudMember(senderName, group: groupUUID)
