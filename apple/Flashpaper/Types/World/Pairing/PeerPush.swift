@@ -210,6 +210,9 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     private let endpoint = URL(string: "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush")!
     private let transport: Transport?
+    var usesInjectedTransport: Bool { transport != nil }
+    private(set) lazy var rooms = GroupRooms(push: self, transport: roomTransport)
+    private let roomTransport: GroupRooms.Transport?
     private let identityProvider: IdentityProvider?
     private let legacyIdentityProvider: IdentityProvider?
     private let applicationState: ApplicationState
@@ -246,6 +249,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         defaults: UserDefaults = .standard,
         credentials: PeerCredentialStore = .shared,
         transport: Transport? = nil,
+        roomTransport: GroupRooms.Transport? = nil,
         identity: IdentityProvider? = nil,
         legacyIdentity: IdentityProvider? = nil,
         token: String? = nil,
@@ -255,6 +259,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         self.defaults = defaults
         self.credentials = credentials
         self.transport = transport
+        self.roomTransport = roomTransport
         identityProvider = identity
         legacyIdentityProvider = legacyIdentity
         self.token = token
@@ -482,7 +487,8 @@ final class PeerPush: NSObject, MessagingDelegate {
     }
 
     /// Sends an authenticated silent control packet (`FPD0`, `FPD2`, `FPD3`) to a paired or link-joined peer.
-    func sendSilentControl(to peer: Data, payload: Data) async throws {
+    func sendSilentControl(to peer: Data, payload: Data, group: UUID? = nil) async throws {
+        if let group, try await rooms.send(payload, to: peer, group: group, action: "silent") { return }
         guard let key = localKey(for: peer), deliveryPeers(key).contains(peer) else {
             throw PushError.unavailable
         }
@@ -492,12 +498,45 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     /// Sends an authenticated encrypted media pointer (`FPD1`) via alert-priority push.
     func sendMediaPointer(to peer: Data, pointer: PeerDriveMedia) async throws {
+        let packet = try pointer.encode()
+        if try await rooms.send(packet, to: peer, group: pointer.group, action: "notify") { return }
         guard let key = localKey(for: peer), deliveryPeers(key).contains(peer) else {
-            throw PushError.unavailable
+            // A member whose inbox is not registered right now can come back, so this send is worth repeating.
+            throw rooms.reaches(peer, group: pointer.group) ? PushError.rejected(404) : .unavailable
         }
         let channel = try PeerChannel(local: key, peer: peer)
-        let box = try channel.sealBytes(try pointer.encode())
+        let box = try channel.sealBytes(packet)
         try await post(["action": "notify", "route": channel.destination, "box": box])
+    }
+
+    /// Every edge that carries flashes: stored memberships and the other members of joined groups.
+    func mediaRows() -> [PhoneMembership] { memberships() + rooms.directRows() }
+
+    /// Everyone this phone reaches itself when it sends to `record`.
+    func sendTargets(for record: CKRecord) -> [PhoneMembership] {
+        let rows = memberships().filter { $0.state == .member }
+        if record.recordType == "PhoneGroup" {
+            guard let row = rows.first(where: { !$0.owned && $0.cameraID == record.recordID.recordName }) else { return [] }
+            return [row] + rooms.directRows(row.group)
+        }
+        guard let group = UUID(uuidString: record.recordID.recordName) else { return [] }
+        return record.isOwnedByCurrentUser ? rows.filter { $0.owned && $0.group == group } : rooms.directRows(group)
+    }
+
+    /// Registers the route of a room inbox once a day, or again after a token change.
+    func registerInbox(_ route: String, owner: String) async throws {
+        guard let token else { throw PushError.unavailable }
+        let slot = stamp(token, route: route)
+        guard WallClock.isDue(defaults.double(forKey: slot), now: Date().timeIntervalSince1970, interval: 86400) else { return }
+        try await post(["action": "register", "token": token, "route": route, "owner": owner])
+        guard self.token == token else { throw CancellationError() }
+        removeCredential(for: Self.pendingRevokePrefix + route)
+        defaults.set(Date().timeIntervalSince1970, forKey: slot)
+    }
+
+    func revokeInbox(_ route: String, owner: String) async {
+        if let token { defaults.removeObject(forKey: stamp(token, route: route)) }
+        await revokeRoute(route, owner: owner)
     }
 
     private func driveEmailKey(owner: Data, peer: Data) -> String {
@@ -615,6 +654,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         let active = activeIdentities()
         for key in active {
             let ownerPub = key.publicKey.rawRepresentation
+            live.formUnion(rooms.liveInboxRoutes(under: ownerPub))
             for peer in deliveryPeers(key) {
                 if let channel = try? PeerChannel(local: key, peer: peer) {
                     live.insert(channel.incoming)
@@ -781,6 +821,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         for key in targetKeys {
             saveDepartures([], key: key)
             let ownerPub = key.publicKey.rawRepresentation
+            await rooms.reset(under: ownerPub)
             // Capture rows before contact retirement discards them, so every cached profile is removed.
             let retiredRows = rows(key)
             var retiredPeers = Set(retiredRows.map(\.peer)).union(peers(key))
@@ -850,6 +891,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         if retireRoutes {
             retireAccountRoutes(previousAccount: previousAccount)
         }
+        rooms.accountChanged()
         groupChanges.send()
     }
 
@@ -868,6 +910,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         let retiredKeys = identities(forAccount: previousAccount)
         for key in retiredKeys {
             let ownerPub = key.publicKey.rawRepresentation
+            for inbox in rooms.inboxes(under: ownerPub) { addRoute(inbox.route, owner: inbox.credential) }
             for peer in deliveryPeers(key) {
                 guard let channel = try? PeerChannel(local: key, peer: peer) else { continue }
                 addRoute(channel.incoming, owner: channel.owner)
@@ -1504,7 +1547,7 @@ final class PeerPush: NSObject, MessagingDelegate {
                 }
             } else if slot.hasPrefix(Self.pendingLinkJoinPrefix) {
                 let stored = storedCredential(for: slot)
-                let generation = stored.flatMap { $0.count == 3 ? Int64($0[0]) : nil }
+                let generation = stored.flatMap { (3...4).contains($0.count) ? Int64($0[0]) : nil }
                 if let generation, now * 1000 >= PhoneMembership.pendingWindowMS,
                    generation < now * 1000 - PhoneMembership.pendingWindowMS {
                     removeCredential(for: slot)
@@ -1568,7 +1611,9 @@ final class PeerPush: NSObject, MessagingDelegate {
                 await registerRoutes()
             }
             // Explicit teardown may have already installed a different account's task.
-            if !Task.isCancelled { registration = nil }
+            guard !Task.isCancelled else { return }
+            registration = nil
+            rooms.refresh()
         }
     }
 
@@ -1663,7 +1708,9 @@ final class PeerPush: NSObject, MessagingDelegate {
                       identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
                 // Stored links were minted here, so a wall-clock rollback must not skip them (#85 C0136).
                 guard let stored = storedCredential(for: slot), stored.count >= 2,
-                      let link = try? PhoneGroupLink(stored[0], now: now, ownerMinted: true) else { continue }
+                      let link = try? PhoneGroupLink(stored[0], now: now, ownerMinted: true),
+                      // Somebody may have used this link through the room while this phone was off.
+                      !rooms.hasUnreadRoom(link.offer.group) else { continue }
                 let keyStamp = stamp(token, route: link.route)
                 guard WallClock.isDue(defaults.double(forKey: keyStamp), now: Date().timeIntervalSince1970, interval: 86400) else {
                     continue
@@ -1699,6 +1746,7 @@ final class PeerPush: NSObject, MessagingDelegate {
             guard let route = userInfo["route"] as? String,
                   let box = userInfo["box"] as? String else { return 4 }
             let keys = activeIdentities()
+            if keys.contains(where: { rooms.liveInboxRoutes(under: $0.publicKey.rawRepresentation).contains(route) }) { return 2 }
             for key in keys {
                 let slot = "peer.invite." + key.publicKey.rawRepresentation.pushBase64 + "." + route
                 if defaults.object(forKey: slot) != nil { return 0 }
@@ -1784,6 +1832,8 @@ final class PeerPush: NSObject, MessagingDelegate {
         for key in activeIdentities() {
             if let result = await redeemLink(route: route, box: box, key: key) { return result }
         }
+        if let result = await rooms.receive(route: route, box: box, systemAlert: systemAlert,
+                                            deliveredIdentifier: deliveredIdentifier) { return result }
         let now = Int(Date().timeIntervalSince1970)
 
         // Check incoming traffic on (currentKey, legacyPeers + dual-rotation aliases) first:
@@ -1913,7 +1963,8 @@ final class PeerPush: NSObject, MessagingDelegate {
         return .noData
     }
 
-    private func processDecryptedPacket(
+    /// `remoteRoute` is the route the push arrived on when the packet came through a room inbox.
+    func processDecryptedPacket(
         _ bytes: Data,
         route: String,
         box: String,
@@ -1922,7 +1973,8 @@ final class PeerPush: NSObject, MessagingDelegate {
         channel: PeerChannel,
         now: Int,
         systemAlert: Bool,
-        deliveredIdentifier: String?
+        deliveredIdentifier: String?,
+        remoteRoute: String? = nil
     ) async -> UIBackgroundFetchResult {
         // Handle incoming FPK1 peer key rotation proposal seamlessly.
         if bytes.prefix(4) == PeerKeyRotate.magic {
@@ -1964,7 +2016,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         if bytes.prefix(4) == PeerDriveMedia.magic {
             guard let pointer = try? PeerDriveMedia.decode(bytes, now: Int64(now) * 1000) else { return .noData }
             // Validate active .member state BEFORE removing delivered alerts or burning replay IDs (F080).
-            guard memberships().contains(where: { $0.peer == peer && pointer.matches($0, inbound: true) }) else {
+            guard mediaRows().contains(where: { $0.peer == peer && pointer.matches($0, inbound: true) }) else {
                 return .noData
             }
             if let deliveredIdentifier, applicationState() == .active {
@@ -1985,7 +2037,8 @@ final class PeerPush: NSObject, MessagingDelegate {
                 peer: peer,
                 route: route,
                 systemAlert: systemAlert,
-                replacingRemoteBox: box
+                replacingRemoteBox: box,
+                remoteRoute: remoteRoute
             )
         }
 
@@ -2013,6 +2066,14 @@ final class PeerPush: NSObject, MessagingDelegate {
             guard replayHistory(history, now: Int64(now))["snap:" + snapshot.id.uuidString] == nil,
                   recordReplayID("snap:" + canonicalID, historyKey: history, now: Int64(now)) else { return .noData }
             return await (resolvedMedia ?? PhoneMedia.shared).handleIncomingSnapshot(snapshot, peer: peer, route: route)
+        }
+
+        if bytes.prefix(4) == GroupRoom.Offer.magic {
+            guard let offer = try? GroupRoom.Offer.decode(bytes, now: Int64(now) * 1000) else { return .noData }
+            let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
+            guard recordReplayID("offer:" + offer.id.uuidString.lowercased(), historyKey: history, now: Int64(now)) else { return .noData }
+            await rooms.accept(offer, from: peer)
+            return .newData
         }
 
         let signal: GroupSignal?
@@ -2060,7 +2121,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         if let effect { await sendReplies(effect, key: key) }
 
         let isBackground = applicationState() == .background
-        let label = contacts().names[peer] ?? "A paired phone"
+        let label = contacts().names[peer] ?? rooms.memberName(peer) ?? "A paired phone"
 
         if let signal, signal.action.isMedia {
             // Legacy media hint from older app version; Drive-backed clients use FPD1 pointers.
@@ -2085,7 +2146,7 @@ final class PeerPush: NSObject, MessagingDelegate {
                     body: body,
                     threadIdentifier: effect?.entry.group.uuidString,
                     isMedia: false,
-                    replacingRemoteRoute: systemAlert ? route : nil,
+                    replacingRemoteRoute: systemAlert ? remoteRoute ?? route : nil,
                     replacingRemoteBox: systemAlert ? box : nil,
                     unreadInboxCount: currentUnreadInboxCount(),
                     silent: systemAlert

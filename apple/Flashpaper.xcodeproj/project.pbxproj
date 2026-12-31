@@ -14,6 +14,8 @@
 		FBA100000000000000000005 /* GoogleService-Info.plist in Resources */ = {isa = PBXBuildFile; fileRef = FBA100000000000000000004 /* GoogleService-Info.plist */; };
 		FBA100000000000000000007 /* PeerPush.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA100000000000000000006 /* PeerPush.swift */; };
 		FBA10000000000000000000D /* PhoneGroups.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA10000000000000000000C /* PhoneGroups.swift */; };
+		A1F0C0DE00000000000000B1 /* GroupRoom.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F0C0DE00000000000000A1 /* GroupRoom.swift */; };
+		A1F0C0DE00000000000000B2 /* GroupRooms.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F0C0DE00000000000000A2 /* GroupRooms.swift */; };
 		B424E0A2F4A1452DBB160AC9 /* PhoneGroupLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4C656346B704D62B2BF3C10 /* PhoneGroupLink.swift */; };
 		FBA200000000000000000011 /* PhoneMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000010 /* PhoneMedia.swift */; };
 		FBA200000000000000000015 /* PhoneProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000014 /* PhoneProfiles.swift */; };
@@ -160,6 +162,7 @@
 		AA1122334455667788990001 /* FlashpaperTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1122334455667788990002 /* FlashpaperTests.swift */; };
 		F1A500010000000000000001 /* PlaybackCardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A500010000000000000002 /* PlaybackCardTests.swift */; };
 		F1A500010000000000000003 /* CameraEditorAndGridTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A500010000000000000004 /* CameraEditorAndGridTests.swift */; };
+		A1F0C0DE00000000000000B3 /* GroupRoomTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F0C0DE00000000000000A3 /* GroupRoomTests.swift */; };
 		F1A500010000000000000005 /* SpotifyAndGroupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A500010000000000000006 /* SpotifyAndGroupTests.swift */; };
 		F1A500010000000000000007 /* MovieAndCameraOrientationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A500010000000000000008 /* MovieAndCameraOrientationTests.swift */; };
 		FB53F01932714A6187DCDF81 /* VideoEnvelopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF9B79EEC7D14E01BA9E6B32 /* VideoEnvelopeTests.swift */; };
@@ -234,6 +237,8 @@
 		FBA100000000000000000004 /* GoogleService-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "GoogleService-Info.plist"; sourceTree = "<group>"; };
 		FBA100000000000000000006 /* PeerPush.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerPush.swift; sourceTree = "<group>"; };
 		FBA10000000000000000000C /* PhoneGroups.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneGroups.swift; sourceTree = "<group>"; };
+		A1F0C0DE00000000000000A1 /* GroupRoom.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupRoom.swift; sourceTree = "<group>"; };
+		A1F0C0DE00000000000000A2 /* GroupRooms.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupRooms.swift; sourceTree = "<group>"; };
 		D4C656346B704D62B2BF3C10 /* PhoneGroupLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneGroupLink.swift; sourceTree = "<group>"; };
 		FBA200000000000000000010 /* PhoneMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMedia.swift; sourceTree = "<group>"; };
 		FBA200000000000000000014 /* PhoneProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneProfiles.swift; sourceTree = "<group>"; };
@@ -256,6 +261,7 @@
 		AA1122334455667788990002 /* FlashpaperTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = FlashpaperTests.swift; sourceTree = "<group>"; };
 		F1A500010000000000000002 /* PlaybackCardTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PlaybackCardTests.swift; sourceTree = "<group>"; };
 		F1A500010000000000000004 /* CameraEditorAndGridTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CameraEditorAndGridTests.swift; sourceTree = "<group>"; };
+		A1F0C0DE00000000000000A3 /* GroupRoomTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupRoomTests.swift; sourceTree = "<group>"; };
 		F1A500010000000000000006 /* SpotifyAndGroupTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyAndGroupTests.swift; sourceTree = "<group>"; };
 		F1A500010000000000000008 /* MovieAndCameraOrientationTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MovieAndCameraOrientationTests.swift; sourceTree = "<group>"; };
 		BF9B79EEC7D14E01BA9E6B32 /* VideoEnvelopeTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = VideoEnvelopeTests.swift; sourceTree = "<group>"; };
@@ -447,6 +453,7 @@
 				AA1122334455667788990002 /* FlashpaperTests.swift */,
 				F1A500010000000000000002 /* PlaybackCardTests.swift */,
 				F1A500010000000000000004 /* CameraEditorAndGridTests.swift */,
+				A1F0C0DE00000000000000A3 /* GroupRoomTests.swift */,
 				F1A500010000000000000006 /* SpotifyAndGroupTests.swift */,
 				F1A500010000000000000008 /* MovieAndCameraOrientationTests.swift */,
 				BF9B79EEC7D14E01BA9E6B32 /* VideoEnvelopeTests.swift */,
@@ -642,6 +649,8 @@
 				B0DA00000000000000000004 /* PhonePairingSession.swift */,
 				FBA100000000000000000006 /* PeerPush.swift */,
 				FBA10000000000000000000C /* PhoneGroups.swift */,
+				A1F0C0DE00000000000000A1 /* GroupRoom.swift */,
+				A1F0C0DE00000000000000A2 /* GroupRooms.swift */,
 				D4C656346B704D62B2BF3C10 /* PhoneGroupLink.swift */,
 				FBA200000000000000000010 /* PhoneMedia.swift */,
 				FBA200000000000000000014 /* PhoneProfiles.swift */,
@@ -1236,6 +1245,8 @@
 				B0DA00000000000000000005 /* PhonePairingSession.swift in Sources */,
 				FBA100000000000000000007 /* PeerPush.swift in Sources */,
 				FBA10000000000000000000D /* PhoneGroups.swift in Sources */,
+				A1F0C0DE00000000000000B1 /* GroupRoom.swift in Sources */,
+				A1F0C0DE00000000000000B2 /* GroupRooms.swift in Sources */,
 				B424E0A2F4A1452DBB160AC9 /* PhoneGroupLink.swift in Sources */,
 				FBA200000000000000000011 /* PhoneMedia.swift in Sources */,
 				FBA200000000000000000015 /* PhoneProfiles.swift in Sources */,
@@ -1253,6 +1264,7 @@
 				AA1122334455667788990001 /* FlashpaperTests.swift in Sources */,
 				F1A500010000000000000001 /* PlaybackCardTests.swift in Sources */,
 				F1A500010000000000000003 /* CameraEditorAndGridTests.swift in Sources */,
+				A1F0C0DE00000000000000B3 /* GroupRoomTests.swift in Sources */,
 				F1A500010000000000000005 /* SpotifyAndGroupTests.swift in Sources */,
 				F1A500010000000000000007 /* MovieAndCameraOrientationTests.swift in Sources */,
 				FB53F01932714A6187DCDF81 /* VideoEnvelopeTests.swift in Sources */,

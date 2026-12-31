@@ -228,13 +228,22 @@ extension PeerPush {
         Self.pendingLinkJoinPrefix + key.publicKey.rawRepresentation.pushBase64 + "." + row.group.uuidString + "." + row.peer.pushBase64
     }
 
-    func savePendingLinkJoin(route: String, box: String, for row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {
-        try? saveCredential([String(row.generation), route, box], for: pendingLinkJoinSlot(for: row, key: key))
+    func savePendingLinkJoin(route: String, box: String, link: PhoneGroupLink? = nil, for row: PhoneMembership,
+                             key: Curve25519.KeyAgreement.PrivateKey) {
+        try? saveCredential([String(row.generation), route, box] + (link.map { [$0.url.absoluteString] } ?? []),
+                            for: pendingLinkJoinSlot(for: row, key: key))
+    }
+
+    /// The link itself, so a join that could not reach the group's room can try it again.
+    func pendingLink(for row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) -> PhoneGroupLink? {
+        guard let stored = storedCredential(for: pendingLinkJoinSlot(for: row, key: key)), stored.count == 4,
+              Int64(stored[0]) == row.generation else { return nil }
+        return try? PhoneGroupLink(stored[3], now: linkTime)
     }
 
     func pendingLinkJoin(for row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) -> (route: String, box: String)? {
         guard let stored = storedCredential(for: pendingLinkJoinSlot(for: row, key: key)),
-              stored.count == 3, Int64(stored[0]) == row.generation else { return nil }
+              (3...4).contains(stored.count), Int64(stored[0]) == row.generation else { return nil }
         return (stored[1], stored[2])
     }
 
@@ -250,16 +259,30 @@ extension PeerPush {
         }
     }
 
-    func storedLinkGroupIDs(for owner: Data) -> Set<UUID> {
+    private func storedLinks(of owner: Data) -> [(slot: String, link: PhoneGroupLink)] {
         let prefix = linkPrefix(owner)
         let now = linkTime
-        var groups = Set<UUID>()
-        for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
-            guard let stored = storedCredential(for: slot), let text = stored.first,
-                  let link = try? PhoneGroupLink(text, now: now, ownerMinted: true) else { continue }
-            groups.insert(link.offer.group)
+        return defaults.dictionaryRepresentation().keys.compactMap { slot in
+            guard slot.hasPrefix(prefix), let text = storedCredential(for: slot)?.first,
+                  let link = try? PhoneGroupLink(text, now: now, ownerMinted: true) else { return nil }
+            return (slot, link)
         }
-        return groups
+    }
+
+    func storedLinkGroupIDs(for owner: Data) -> Set<UUID> { Set(storedLinks(of: owner).map(\.link.offer.group)) }
+
+    func storedLinks(for group: UUID) -> [PhoneGroupLink] {
+        activeIdentities().flatMap { storedLinks(of: $0.publicKey.rawRepresentation) }.map(\.link).filter { $0.offer.group == group }
+    }
+
+    /// Somebody joined with this link through the group's room, which also deleted its push route.
+    func burnLink(group: UUID, generation: Int64) {
+        for key in activeIdentities() {
+            for (slot, link) in storedLinks(of: key.publicKey.rawRepresentation)
+                where link.offer.group == group && link.offer.generation == generation {
+                removeCredential(for: slot)
+            }
+        }
     }
 
     /// The relay accepts 90 requests a minute from one phone. This leaves room for everything else it sends.
@@ -306,6 +329,7 @@ extension PeerPush {
             throw PushError.invalid
         }
         try saveLink(link, credential: credential, now: linkTime)
+        await rooms.prepare(link)
         let admin = ProfileName.sender(Current.cloudKitUserSubject.value?[UserAliasKey.name] as? String)
             ?? ProfileName.cachedSender()
         return link.sharingURL(admin: admin)
@@ -348,6 +372,8 @@ extension PeerPush {
         let link = try PhoneGroupLink(text, now: linkTime)
         guard let key = identity(), let token else { throw PushError.unavailable }
         let waiting = link.membership(peer: link.owner, owned: false)
+        if rows(key).contains(where: { $0.id == waiting.id && $0.state == .member }) { return }
+        if await rooms.join(link) { return }
         let channel = try PeerChannel(local: key, peer: link.owner)
         let box = try link.request(using: key)
         try await post(["action": "register", "token": token, "route": channel.incoming, "owner": channel.owner])
@@ -359,7 +385,7 @@ extension PeerPush {
         if let old, old.state == .member { return }
         guard old == waiting || (old?.generation ?? 0) < waiting.generation else { throw PushError.invalid }
         put(waiting, key: key)
-        savePendingLinkJoin(route: link.route, box: box, for: waiting, key: key)
+        savePendingLinkJoin(route: link.route, box: box, link: link, for: waiting, key: key)
         do {
             try await post(["action": "group", "route": link.route, "box": box])
         } catch is CancellationError {
@@ -437,10 +463,13 @@ extension PeerPush {
     }
 
     func redeemLink(route: String, box: String, key: Curve25519.KeyAgreement.PrivateKey) async -> UIBackgroundFetchResult? {
+        let link = storedCredential(for: linkPrefix(key.publicKey.rawRepresentation) + route)?.first
+            .flatMap { try? PhoneGroupLink($0, now: linkTime, ownerMinted: true) }
         switch acceptLink(route: route, box: box, key: key, groups: Current.cloudKitGroupsSubject.value, now: linkTime) {
         case .unknown: return nil
         case .ignored: return .noData
         case let .joined(effect, credential):
+            if let link { rooms.linkUsed(link) }
             refresh()
             await sendReplies(effect, key: key)
             await revokeRoute(route, owner: credential)

@@ -118,6 +118,8 @@ nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
     /// Local bookkeeping, never sent (F079): the newest `.update` signal `sentAt` applied to `title`,
     /// so out-of-order older title updates never regress a newer group name.
     var titleSentAt: Int64? = nil
+    /// An edge to another member, made from the group's room and never stored.
+    var isDirect: Bool? = nil
     var id: ID { .init(group: group, peer: peer, owned: owned) }
 
     static let pendingWindowMS: Int64 = 86_400_000
@@ -129,6 +131,18 @@ nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.group == rhs.group && lhs.title == rhs.title && lhs.peer == rhs.peer && lhs.owned == rhs.owned
             && lhs.generation == rhs.generation && lhs.state == rhs.state && lhs.viaLink == rhs.viaLink
+            && lhs.isDirect == rhs.isDirect
+    }
+
+    /// Both ends of a direct edge use this generation. Memberships use a time in milliseconds.
+    static let directGeneration: Int64 = 1
+
+    var sendsToOwner: Bool { !owned && isDirect != true }
+
+    /// Whether a packet with these fields belongs to this edge.
+    func matches(group: UUID, generation: Int64, toOwner: Bool, inbound: Bool) -> Bool {
+        self.group == group && self.generation == generation && state == .member
+            && (isDirect == true || (owned == toOwner) == inbound)
     }
 
     var cameraID: String { "phone.\(peer.pushBase64).\(group.uuidString)" }
@@ -170,6 +184,13 @@ nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
     func signal(_ action: GroupSignal.Action) -> GroupSignal {
         GroupSignal(action: action, group: group, generation: generation,
                     title: action == .invite || action == .update ? title : "")
+    }
+}
+
+nonisolated extension PhoneMembership {
+    init(direct peer: Data, group: UUID, title: String) {
+        self.init(group: group, title: title, peer: peer, owned: false, generation: Self.directGeneration,
+                  state: .member, viaLink: true, isDirect: true)
     }
 }
 
@@ -518,6 +539,10 @@ extension PeerPush {
         }
         defaults.set(data, forKey: storageKey(key))
         if let consumedInvite { removeCredential(for: consumedInvite) }
+        for old in previous where old.state == .member
+            && !rows.contains(where: { $0.id == old.id && $0.state == .member }) {
+            rooms.ended(old)
+        }
         groupChanges.send()
         resolvedMedia?.refresh()
         return true
@@ -696,6 +721,7 @@ extension PeerPush {
         // the owner's direct route on HTTP 404 (owner already redeemed link.route) (F084).
         if tryPendingLink, waiting.viaLink == true,
            let pending = pendingLinkJoin(for: waiting, key: key) {
+            if let link = pendingLink(for: waiting, key: key), await rooms.join(link) { return }
             do {
                 try await post(["action": "group", "route": pending.route, "box": pending.box])
                 return
@@ -732,6 +758,7 @@ extension PeerPush {
             closed.state = .closed
             let departure = queueDeparture(for: closed, key: key)
             put(closed, key: key)
+            rooms.dropNow(closed)
             departures.append((key, departure))
         }
         var firstError: Error?
@@ -758,6 +785,7 @@ extension PeerPush {
 
     private func queueGroupDeletionDepartures(_ id: String) {
         guard let group = UUID(uuidString: id) else { return }
+        rooms.groupDeleted(group)
         for key in activeIdentities() {
             revokeLinks(for: group, owner: key.publicKey.rawRepresentation)
             for var row in rows(key) where row.owned && row.group == group && row.state != .closed {
@@ -786,7 +814,13 @@ extension PeerPush {
     func tapGroup(_ row: PhoneMembership) async throws {
         let active = memberships()
         guard active.contains(row), row.state == .member, let key = localKey(for: row) else { throw PushError.invalid }
-        if !row.owned { return try await transmit(row, .sendTap, key: key) }
+        if !row.owned {
+            let tap = try GroupSignal(action: .groupTap, group: row.group, generation: PhoneMembership.directGeneration).encode()
+            for target in rooms.directRows(row.group) where !rooms.isCloudMember(target.peer, group: row.group) {
+                _ = try? await rooms.send(tap, to: target.peer, group: row.group, action: "notify")
+            }
+            return try await transmit(row, .sendTap, key: key)
+        }
         var failed = false
         for target in active where target.group == row.group && target.owned && target.state == .member {
             guard let idKey = localKey(for: target) else { failed = true; continue }
@@ -814,16 +848,26 @@ extension PeerPush {
         let allowed = activeIdentities().contains { $0.publicKey.rawRepresentation == key.publicKey.rawRepresentation }
         guard allowed,
               row.viaLink == true || peers(key).contains(row.peer), row.state == .closed || rows(key).contains(row) else { throw PushError.unavailable }
+        let packet = try signal.encode()
+        if try await rooms.send(packet, to: row.peer, group: row.group, action: signal.action.delivery) { return }
         let channel = try PeerChannel(local: key, peer: row.peer)
-        let box = try channel.sealBytes(signal.encode())
+        let box = try channel.sealBytes(packet)
         try await post(["action": signal.action.delivery, "route": channel.destination, "box": box])
     }
 
     func applyGroup(_ signal: GroupSignal, peer: Data, key: Curve25519.KeyAgreement.PrivateKey,
                     allowPreemptiveRemove: Bool = true) -> GroupEffect? {
+        if signal.action == .groupTap, signal.generation == PhoneMembership.directGeneration,
+           let row = rooms.directRows(signal.group).first(where: { $0.peer == peer }) {
+            return GroupEffect(entry: row, message: "sent a tap.")
+        }
         let list = rows(key)
-        guard let effect = GroupEffect.apply(signal, from: peer, rows: list, now: nowMS,
+        guard var effect = GroupEffect.apply(signal, from: peer, rows: list, now: nowMS,
                                              allowPreemptiveRemove: allowPreemptiveRemove) else { return nil }
+        if rooms.reaches(peer, group: signal.group) {
+            // This member already belongs to the group and tapped the others itself.
+            effect.replies.removeAll { target, _ in rooms.reaches(target.peer, group: target.group) }
+        }
         if !list.contains(where: { $0 == effect.entry && $0.titleSentAt == effect.entry.titleSentAt }) {
             put(effect.entry, key: key)
         }
@@ -844,6 +888,7 @@ extension PeerPush {
                 }
             }
             revokeRouteIfUnused(for: peer, key: key)
+            rooms.dropNow(effect.entry)
         }
         // Group media coming from the owner may have been forwarded for another member.
         if signal.action == .sendMedia, let preview = effect.preview {

@@ -246,6 +246,24 @@ extension CKContainer {
         return Current.cloudKitGroupsSubject.value?.first { $0.recordID == saved.recordID } ?? saved
     }
 
+    /// iCloud members read this encrypted field to reach the group's phones without its owner.
+    private nonisolated static let roomField = "room"
+
+    func saveRoomInvite(_ invite: Data, for group: UUID) async throws {
+        guard let record = Current.cloudKitGroupsSubject.value?.first(where: {
+            $0.isOwnedByCurrentUser && $0.share != nil && UUID(uuidString: $0.recordID.recordName) == group
+        }) else { throw CloudKitSyncError.missingShareReference }
+        let saved = try await privateCloudDatabase.record(for: record.recordID)
+        guard saved.encryptedValues[Self.roomField] as? Data != invite else { return }
+        saved.encryptedValues[Self.roomField] = invite
+        let result = try await privateCloudDatabase.modifyRecords(saving: [saved], deleting: [])
+        for save in result.saveResults.values { _ = try save.get() }
+    }
+
+    func roomInvite(for group: CKRecord) async throws -> Data? {
+        try await sharedCloudDatabase.record(for: group.recordID).encryptedValues[Self.roomField] as? Data
+    }
+
     /// Merges a freshly saved owned group into the in-memory group snapshot whenever a post-save
     /// CloudKit refresh fails or lags, so downstream consumers immediately observe it (F107).
     @MainActor
@@ -647,6 +665,11 @@ extension CKContainer {
             Current.cloudKitGroupsSubject.send(groups)
             // Phones that joined without iCloud get the roster and picture from this snapshot.
             PhoneMedia.shared.groupsDidChange()
+            let rooms = PeerPush.shared.rooms
+            rooms.refresh()
+            Task {
+                await rooms.groupsLoaded(groups, userRecordName: verifiedScope.recordName) { try await self.roomInvite(for: $0) }
+            }
         }.value
     }
 
@@ -696,6 +719,13 @@ extension CKContainer {
                     if let shareID = record.share?.recordID,
                        let share = shares?[shareID] as? CKShare {
                         _ = try? await updateShareMetadataIfNeeded(share, group: record)
+                        if let id = UUID(uuidString: record.recordID.recordName),
+                           let members = try? MessageRoutingHelper.recipientRecordIDs(
+                               from: share.participants, currentUserParticipant: share.currentUserParticipant,
+                               currentUserRecordID: currentUserID
+                           ) {
+                            await PeerPush.shared.rooms.cloudParticipantsChanged(id, userRecordNames: Set(members.map(\.recordName)))
+                        }
                     }
                 }
             } catch {

@@ -783,12 +783,13 @@ extension CKContainer {
     }
 
     /// Resolve fresh membership and keys for this capture while the movie is being finalized.
-    func resolveRecipients(for group: CKRecord) async -> Result<MessageRecipients, Error> {
-        do { return .success(try await CloudRetry.run { try await self.lookUpRecipients(for: group).get() }) }
+    /// `reached` holds the room tags of members that already have the flash.
+    func resolveRecipients(for group: CKRecord, skipping reached: Set<Data> = []) async -> Result<MessageRecipients, Error> {
+        do { return .success(try await CloudRetry.run { try await self.lookUpRecipients(for: group, skipping: reached).get() }) }
         catch { return .failure(error) }
     }
 
-    private func lookUpRecipients(for group: CKRecord) async -> Result<MessageRecipients, Error> {
+    private func lookUpRecipients(for group: CKRecord, skipping reached: Set<Data>) async -> Result<MessageRecipients, Error> {
         let start = ContinuousClock.now
         defer { AppLogger.cloudKit.info("Recipient lookup took \(String(describing: start.duration(to: .now)), privacy: .public)") }
         let groupName = (group[GroupKey.name] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Group"
@@ -813,11 +814,19 @@ extension CKContainer {
                 share = (try? await updateShareMetadataIfNeeded(share, group: group)) ?? share
             }
 
-            let participantRecordIDs = try MessageRoutingHelper.recipientRecordIDs(
+            var participantRecordIDs = try MessageRoutingHelper.recipientRecordIDs(
                 from: share.participants,
                 currentUserParticipant: share.currentUserParticipant,
                 currentUserRecordID: currentUserID
             )
+            if group.isOwnedByCurrentUser, let id = UUID(uuidString: group.recordID.recordName) {
+                await PeerPush.shared.rooms.cloudParticipantsChanged(id, userRecordNames: Set(participantRecordIDs.map(\.recordName)))
+                if !reached.isEmpty {
+                    participantRecordIDs = await MainActor.run { [participantRecordIDs] in
+                        participantRecordIDs.filter { !PeerPush.shared.rooms.reachesCloudMember($0.recordName, group: id, among: reached) }
+                    }
+                }
+            }
 
             // Never fall back to writing outgoing media into publicCloudDatabase; require a writable
             // group zone in the owner's personal iCloud storage (private/shared database).
@@ -850,10 +859,11 @@ extension CKContainer {
         do {
             let recipients = try lookup.get()
             let group = recipients.group
-            let targets = await PeerPush.shared.memberships().filter { row in
-                guard row.state == .member else { return false }
-                if group.recordType == "PhoneGroup" { return !row.owned && row.cameraID == group.recordID.recordName }
-                return group.isOwnedByCurrentUser && row.owned && row.group == UUID(uuidString: group.recordID.recordName)
+            var targets = await PeerPush.shared.sendTargets(for: group)
+            if targets.isEmpty, let id = UUID(uuidString: group.recordID.recordName) {
+                // The first phone may have joined this iCloud group a moment ago.
+                await PeerPush.shared.rooms.freshen(id)
+                targets = await PeerPush.shared.sendTargets(for: group)
             }
             guard recipients.expectedCount > 0 || !targets.isEmpty else {
                 return .noOtherParticipants(groupName: recipients.groupName)
@@ -948,14 +958,15 @@ extension CKContainer {
         // A member can leave or get a new title between capture and upload. Send to everyone who is still there.
         let phonePayload: PhonePayload? = await MainActor.run {
             guard let payload = batch.phonePayload else { return nil }
-            let members = PeerPush.shared.memberships()
+            let members = PeerPush.shared.mediaRows()
             let current = payload.targets.compactMap { target in
                 members.first {
                     $0.state == .member && $0.group == target.group && $0.peer == target.peer && $0.owned == target.owned
                 }
             }
             return current.isEmpty ? payload
-                : PhonePayload(bytes: payload.bytes, type: payload.type, targets: current, sender: payload.sender)
+                : PhonePayload(bytes: payload.bytes, type: payload.type, targets: current, sender: payload.sender,
+                               toEveryone: payload.toEveryone)
         }
         let phoneCount = phonePayload?.targets.count ?? 0
         let expectedCount = batch.records.count + phoneCount
@@ -1020,7 +1031,8 @@ extension CKContainer {
         groupID: UUID,
         plaintext: Data,
         type: UInt8,
-        expectedAccount: String
+        expectedAccount: String,
+        skipping reached: Set<Data> = []
     ) async throws {
         guard (1...4).contains(type), (1...PeerDriveMedia.maximum).contains(plaintext.count) else {
             throw PushError.invalid
@@ -1037,7 +1049,7 @@ extension CKContainer {
         // Only groups with a CloudKit share can have native iCloud participants.
         guard let group = ownedGroup, group.share != nil else { return }
 
-        let recipients = try await resolveRecipients(for: group).get()
+        let recipients = try await resolveRecipients(for: group, skipping: reached).get()
         guard recipients.expectedCount > 0 else { return }
         guard recipients.encryptionKeys != nil else {
             throw PeerDriveError.deliveryFailed
@@ -1468,11 +1480,13 @@ extension CKContainer {
                 }
                 let createdAtMS = Int64((record.creationDate ?? Date()).timeIntervalSince1970 * 1000)
                 let phoneTargets = await MainActor.run {
-                    MessageRoutingHelper.bridgeTargetMemberships(
+                    let rooms = PeerPush.shared.rooms
+                    let isDirectSender = rooms.reachesCloudMember(senderName, group: groupUUID)
+                    return MessageRoutingHelper.bridgeTargetMemberships(
                         for: groupUUID,
                         createdAtMS: createdAtMS,
                         in: PeerPush.shared.memberships()
-                    )
+                    ).filter { !isDirectSender || !rooms.reaches($0.peer, group: groupUUID) }
                 }
                 guard !phoneTargets.isEmpty else { return true }
                 guard let outputURL else { return false }

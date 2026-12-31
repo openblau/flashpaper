@@ -50,6 +50,11 @@ All boxes are ChaCha20-Poly1305 in combined form (12-byte nonce, ciphertext, 16-
 Card flags: `1` owner, `2` iCloud member. A card without an iCloud tag holds 16 zero bytes. After a key change the
 owner sends each remaining member's grant through the ordinary pairwise channel instead of an invitation grant key.
 
+The room key is not known yet when a phone asks to join, so the card in a join request is sealed with the invitation
+grant key and carries epoch `0` and 32 zero bytes as its inbox route. Only the owner can open it, which is enough to
+include the phone in a key change. The phone replaces it with its real card as soon as its inbox is registered. Other
+phones skip cards that they cannot open, and nobody sends to a zero inbox route.
+
 An envelope is delivered with `peerPush` to the recipient's inbox route. The pairwise box inside is the same box the
 two phones would otherwise exchange on their pairwise route, so the sender is authenticated by its own key.
 
@@ -71,8 +76,8 @@ Profiles, rosters and pictures still come from the owner.
 ## Rules
 
 1. **Join.** Ask the room first. If it refuses or cannot be reached, use the older request to the link's push route
-   and keep retrying the room while the join is pending. On success the membership is confirmed at once: register the inbox, write the card, send
-   `FPG1` join to the owner and `FPH1` joined to the others.
+   and keep retrying the room while the join is pending. On success the membership is confirmed at once: register the
+   inbox, write the card, send `FPG1` join to the owner and `FPH1` joined to the others.
 2. **Send.** Read the room, waiting at most a few seconds, then send to the owner's membership and every other card.
    If the room cannot be read, use the cards from last time.
 3. **Receive.** If an envelope comes from an unknown key, read the room. Drop it if the key is still unknown, and keep
@@ -81,5 +86,8 @@ Profiles, rosters and pictures still come from the owner.
 5. **Remove.** The owner drops the card and replaces the key in one request. `410` tells a phone it was removed.
    `404` means that the room is gone, and the phone falls back to the owner's phone until a new offer arrives.
 6. **One link, one phone.** Joining through the room deletes the link's push route, and redeeming the push route
-   revokes the room invitation.
-7. **No room service.** Every room request may fail without breaking invite links, sending or receiving.
+   revokes the room invitation. The owner's phone forgets a link as soon as it finds the card that used it, and does
+   not register the push routes of its links again before it has read the room.
+7. **Forged edges.** From a key that is not the owner's, a member accepts only `FPD1`, `FPD2`, `FPH1` and an `FPG1`
+   group tap. Group taps go to phone members only, not to iCloud members.
+8. **No room service.** Every room request may fail without breaking invite links, sending or receiving.

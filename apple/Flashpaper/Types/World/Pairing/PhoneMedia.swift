@@ -103,7 +103,7 @@ nonisolated struct PeerDriveMedia: Codable, Equatable, Sendable {
     var isVideo: Bool { type == 3 || type == 4 }
 
     func matches(_ row: PhoneMembership, inbound: Bool) -> Bool {
-        row.group == group && row.generation == generation && row.state == .member && (row.owned == toOwner) == inbound
+        row.matches(group: group, generation: generation, toOwner: toOwner, inbound: inbound)
     }
 
     func forwardingTargets(from sender: PhoneMembership, members: [PhoneMembership]) -> [PhoneMembership] {
@@ -227,7 +227,7 @@ nonisolated struct PeerDriveAck: Equatable, Sendable {
     let sent: Int64
 
     func matches(_ row: PhoneMembership, inbound: Bool) -> Bool {
-        row.group == group && row.generation == generation && row.state == .member && (row.owned == toOwner) == inbound
+        row.matches(group: group, generation: generation, toOwner: toOwner, inbound: inbound)
     }
 
     func encode() -> Data {
@@ -282,7 +282,7 @@ nonisolated struct PeerDriveSnapshot: Codable, Equatable, Sendable {
     let fileID: String
 
     func matches(_ row: PhoneMembership, inbound: Bool) -> Bool {
-        row.group == group && row.generation == generation && row.state == .member && (row.owned == toOwner) == inbound
+        row.matches(group: group, generation: generation, toOwner: toOwner, inbound: inbound)
     }
 
     static func blobAAD(group: UUID, kind: UInt8, id: UUID, size: Int) -> Data {
@@ -375,6 +375,8 @@ nonisolated struct PhonePayload: Sendable {
     let type: UInt8
     let targets: [PhoneMembership]
     let sender: String?
+    /// Also send to people who join the group while the upload is running.
+    var toEveryone = false
 
     @concurrent static func originalSender(file: URL, bytes: Data, type: UInt8) async -> PhoneProfile? {
         let metadata: PlaybackMetadata?
@@ -403,7 +405,7 @@ nonisolated struct PhonePayload: Sendable {
         let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
         guard (1...PeerDriveMedia.maximum).contains(bytes.count) else { throw PushError.invalid }
         let detected = type == 2 && bytes.starts(with: [0xff, 0xd8]) ? UInt8(1) : type
-        return Self(bytes: bytes, type: detected, targets: targets, sender: sender)
+        return Self(bytes: bytes, type: detected, targets: targets, sender: sender, toEveryone: true)
     }
 }
 
@@ -584,7 +586,8 @@ final class PhoneMedia {
         }
     }
 
-    typealias CloudBridgeHandler = @MainActor (_ groupID: UUID, _ plaintext: Data, _ type: UInt8, _ account: String) async throws -> Void
+    typealias CloudBridgeHandler = @MainActor (_ groupID: UUID, _ plaintext: Data, _ type: UInt8, _ account: String,
+                                                  _ alreadyReached: Set<Data>) async throws -> Void
     typealias RosterSnapshotProvider = @MainActor (PhoneMembership) async -> Data?
     typealias ProfilePayloadProvider = @MainActor () async -> Data?
 
@@ -654,12 +657,13 @@ final class PhoneMedia {
         self.applicationState = applicationState
         self.inboxDirectoryOverride = inboxDirectory
         self.loadInboxAction = loadInbox ?? { await CKContainer.flashpaper.loadInbox().value }
-        self.cloudBridge = cloudBridge ?? { groupID, plaintext, type, expectedAccount in
+        self.cloudBridge = cloudBridge ?? { groupID, plaintext, type, expectedAccount, alreadyReached in
             try await CKContainer.flashpaper.bridgePeerMediaToCloud(
                 groupID: groupID,
                 plaintext: plaintext,
                 type: type,
-                expectedAccount: expectedAccount
+                expectedAccount: expectedAccount,
+                skipping: alreadyReached
             )
         }
         self.pictureSnapshotProvider = pictureSnapshot ?? { row in await PhoneGroupPicture.snapshot(for: row) }
@@ -932,7 +936,7 @@ final class PhoneMedia {
             id: UUID(),
             sent: nowMS()
         )
-        try? await push.sendSilentControl(to: row.peer, payload: ack.encode())
+        try? await push.sendSilentControl(to: row.peer, payload: ack.encode(), group: row.group)
     }
 
     /// Sends a rate-limited `FPD2` ACK for an already-processed duplicate `FPD1` delivery (F080).
@@ -981,7 +985,7 @@ final class PhoneMedia {
               (1...4).contains(payload.type),
               !payload.targets.isEmpty else { throw PushError.unavailable }
 
-        let initialMembers = push.memberships()
+        let initialMembers = push.mediaRows()
         let validatedTargets: [PhoneMembership]
         if allowActiveSubset {
             validatedTargets = payload.targets.filter { $0.state == .member && initialMembers.contains($0) }
@@ -1014,8 +1018,11 @@ final class PhoneMedia {
                 await deleteDelivery(fileID, account: account)
                 throw CloudKitSyncError.remoteIdentityChanged
             }
-            let currentMembers = push.memberships()
-            let activeTargets = groupTargets.filter { $0.state == .member && currentMembers.contains($0) }
+            if payload.toEveryone { await push.rooms.freshen(groupID) }
+            let currentMembers = push.mediaRows()
+            let activeTargets = payload.toEveryone
+                ? currentMembers.filter { $0.group == groupID && $0.state == .member && $0.owned == groupTargets[0].owned }
+                : groupTargets.filter { $0.state == .member && currentMembers.contains($0) }
             guard !activeTargets.isEmpty else {
                 await deleteDelivery(fileID, account: account)
                 if allowActiveSubset { continue }
@@ -1050,7 +1057,7 @@ final class PhoneMedia {
                                 type: payload.type,
                                 group: remaining.group,
                                 generation: remaining.generation,
-                                toOwner: !remaining.owned,
+                                toOwner: remaining.sendsToOwner,
                                 id: transferID,
                                 sent: pointerSent,
                                 size: payload.bytes.count,
@@ -1071,7 +1078,7 @@ final class PhoneMedia {
                     }
                     throw Task.isCancelled ? CancellationError() : CloudKitSyncError.remoteIdentityChanged
                 }
-                guard push.memberships().contains(row) else {
+                guard push.mediaRows().contains(row) else {
                     permanentlyPrunedPeers.insert(row.peer.pushBase64)
                     continue
                 }
@@ -1079,7 +1086,7 @@ final class PhoneMedia {
                     type: payload.type,
                     group: row.group,
                     generation: row.generation,
-                    toOwner: !row.owned,
+                    toOwner: row.sendsToOwner,
                     id: transferID,
                     sent: pointerSent,
                     size: payload.bytes.count,
@@ -1105,7 +1112,7 @@ final class PhoneMedia {
                                 type: payload.type,
                                 group: remaining.group,
                                 generation: remaining.generation,
-                                toOwner: !remaining.owned,
+                                toOwner: remaining.sendsToOwner,
                                 id: transferID,
                                 sent: pointerSent,
                                 size: payload.bytes.count,
@@ -1165,10 +1172,11 @@ final class PhoneMedia {
         peer: Data,
         route: String,
         systemAlert: Bool,
-        replacingRemoteBox box: String
+        replacingRemoteBox box: String,
+        remoteRoute: String? = nil
     ) async -> UIBackgroundFetchResult {
         guard let account = resolvedAccount() else { return .noData }
-        let members = push.memberships()
+        let members = push.mediaRows()
         guard let sender = members.first(where: { $0.peer == peer && pointer.matches($0, inbound: true) }) else {
             return .noData
         }
@@ -1182,7 +1190,7 @@ final class PhoneMedia {
         enqueuePendingMedia(item, account: account)
 
         let isBackground = applicationState() == .background
-        let label = push.contacts().names[peer] ?? "A paired phone"
+        let label = push.contacts().names[peer] ?? push.rooms.memberName(peer) ?? "A paired phone"
         let senderDisplay = pointer.senderName.isEmpty ? label : pointer.senderName
         let title = sender.title.isEmpty ? "Flashpaper" : sender.title
         let body = "\(senderDisplay) sent a \(pointer.isVideo ? "video" : "photo")."
@@ -1196,7 +1204,7 @@ final class PhoneMedia {
                 body: body,
                 threadIdentifier: sender.group.uuidString,
                 isMedia: true,
-                replacingRemoteRoute: systemAlert ? route : nil,
+                replacingRemoteRoute: systemAlert ? remoteRoute ?? route : nil,
                 replacingRemoteBox: systemAlert ? box : nil,
                 unreadInboxCount: push.currentUnreadInboxURLs().count,
                 silent: systemAlert
@@ -1227,7 +1235,7 @@ final class PhoneMedia {
     /// Called by `PeerPush` when an authenticated silent `FPD2` ACK or roster request arrives.
     func handleAck(_ ack: PeerDriveAck, peer: Data) async -> UIBackgroundFetchResult {
         guard let account = resolvedAccount(),
-              let row = push.memberships().first(where: { $0.peer == peer && ack.matches($0, inbound: true) }) else {
+              let row = push.mediaRows().first(where: { $0.peer == peer && ack.matches($0, inbound: true) }) else {
             return .noData
         }
         if ack.kind == .rosterRequest {
@@ -1297,7 +1305,7 @@ final class PhoneMedia {
                 removeOutboundPointer(fileID: item.fileID, peer: item.peer, account: account)
                 continue
             }
-            let isStillMember = push.memberships().contains {
+            let isStillMember = push.mediaRows().contains {
                 $0.peer == item.peer && item.pointer.matches($0, inbound: false)
             }
             guard isStillMember else {
@@ -1375,7 +1383,7 @@ final class PhoneMedia {
         let transferKey = ActiveTransferKey(route: item.route, kind: .media, id: pointer.id)
         guard !activeDownloads.contains(transferKey) else { return }
 
-        let members = push.memberships()
+        let members = push.mediaRows()
         guard let sender = members.first(where: { $0.peer == item.peer && pointer.matches($0, inbound: true) }) else {
             discardPendingMedia(
                 matching: { $0.route == item.route && $0.pointer.id.uuidString.lowercased() == canonicalID },
@@ -1403,7 +1411,7 @@ final class PhoneMedia {
 
             try Task.checkCancellation()
             guard resolvedAccount() == account else { return }
-            let postDownloadMembers = push.memberships()
+            let postDownloadMembers = push.mediaRows()
             guard let postSender = postDownloadMembers.first(where: {
                 $0.id == sender.id && $0.generation == sender.generation && $0.state == .member
             }) else {
@@ -1457,8 +1465,11 @@ final class PhoneMedia {
                     $0.id == sender.id && $0.generation == sender.generation && $0.state == .member
                 }) else { return }
 
+                // A sender with a room card has already sent to everyone else who has one.
+                let isDirectSender = push.rooms.reaches(currentSender.peer, group: pointer.group)
                 if !mutableItem.forwardedToPeers {
                     let others = pointer.forwardingTargets(from: currentSender, members: currentMembers)
+                        .filter { !isDirectSender || !push.rooms.reaches($0.peer, group: pointer.group) }
                     if !others.isEmpty {
                         // Use published profile name or verified senderName — never private local nicknames (F076).
                         let verifiedSenderName = push.profile(for: currentSender)?.name ?? pointer.senderName
@@ -1478,7 +1489,8 @@ final class PhoneMedia {
                 if !mutableItem.bridgedToCloud {
                     try Task.checkCancellation()
                     guard resolvedAccount() == account else { return }
-                    try await cloudBridge(pointer.group, plaintext, pointer.type, account)
+                    try await cloudBridge(pointer.group, plaintext, pointer.type, account,
+                                          isDirectSender ? push.rooms.reachableCloudTags(pointer.group) : [])
                     mutableItem.bridgedToCloud = true
                     updatePendingMediaItem(mutableItem, account: account)
                 }
@@ -1705,7 +1717,7 @@ final class PhoneMedia {
                 contentKey: sealed.key,
                 fileID: fileID
             )
-            try await push.sendSilentControl(to: row.peer, payload: pointer.encode())
+            try await push.sendSilentControl(to: row.peer, payload: pointer.encode(), group: row.group)
             return true
         } catch {
             if let uploadedFileID {
@@ -1720,11 +1732,11 @@ final class PhoneMedia {
             kind: kind,
             group: group,
             generation: generation,
-            toOwner: toOwner,
+            toOwner: toOwner && !push.rooms.directRows(group).contains { $0.peer == peer },
             id: id,
             sent: nowMS()
         )
-        try? await push.sendSilentControl(to: peer, payload: ack.encode())
+        try? await push.sendSilentControl(to: peer, payload: ack.encode(), group: group)
     }
 
     nonisolated static func commitToInbox(

@@ -2404,7 +2404,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in },
+            cloudBridge: { _, _, _, _, _ in },
             rosterSnapshot: { _ in nil },
             profilePayload: { nil }
         )
@@ -2484,7 +2484,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
 
         let tid = UUID()
@@ -2608,7 +2608,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { bridgedGroup, bridgedData, bridgedType, expectedAcc in
+            cloudBridge: { bridgedGroup, bridgedData, bridgedType, expectedAcc, _ in
                 bridgeCalls.withLock { $0 += 1 }
                 #expect(bridgedGroup == group)
                 #expect(bridgedData == plaintext)
@@ -2764,7 +2764,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
 
         // Peer B push fails during enqueue -> durable retry entry is recorded and enqueue succeeds for Peer A.
@@ -2827,7 +2827,7 @@ struct Pack3DeliveryAndMediaTests {
         let avatar = LockedBox(try #require(makeSolidImage(size: CGSize(width: 800, height: 600), color: .red).pngData()))
         func media(_ h: IsolatedHarness, picture: PhoneMedia.RosterSnapshotProvider?) -> PhoneMedia {
             PhoneMedia(push: h.push, transport: transport, notifications: h.notifications, account: h.account,
-                       nowMS: { nowMS }, inboxDirectory: h.inbox, loadInbox: {}, cloudBridge: { _, _, _, _ in },
+                       nowMS: { nowMS }, inboxDirectory: h.inbox, loadInbox: {}, cloudBridge: { _, _, _, _, _ in },
                        rosterSnapshot: { _ in nil }, pictureSnapshot: picture, profilePayload: { nil })
         }
         let sender = media(owner, picture: { _ in PhoneGroupPicture.encode(avatar.withLock { $0 }) })
@@ -2917,7 +2917,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
         let id = UUID()
         try await media.enqueue(PhonePayload(bytes: Data([1, 2, 3]), type: 3, targets: [row], sender: "Owner"), id: id)
@@ -2974,7 +2974,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
 
         _ = await media.handleIncomingSnapshot(pointer, peer: memberPeer, route: try PeerChannel(local: owner, peer: memberPeer).incoming)
@@ -3038,7 +3038,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
 
         let sender = try PeerChannel(local: ownerKey, peer: local.publicKey.rawRepresentation)
@@ -3094,7 +3094,7 @@ struct Pack3DeliveryAndMediaTests {
             monotonicNow: { mono },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
         _ = mediaDup // binds as h.push.mediaObserver
         let dupResult = await h.push.receive(["route": sender.destination, "box": fpd1Box])
@@ -3167,7 +3167,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
 
         let ptr = PeerDriveMedia(
@@ -3322,7 +3322,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
 
         let tid1 = UUID()
@@ -3444,7 +3444,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { 1_800_000_000_000 },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in },
+            cloudBridge: { _, _, _, _, _ in },
             rosterSnapshot: { _ in rosterBody },
             profilePayload: { nil }
         )
@@ -3501,7 +3501,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
 
         // Two uploads with the SAME transferID produce distinct fileIDs and must NOT overwrite each other.
@@ -3544,7 +3544,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
         h.sentPayloads.withLock { $0.removeAll() }
         let stalePtr = PeerDriveMedia(
@@ -3593,7 +3593,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in }
+            cloudBridge: { _, _, _, _, _ in }
         )
         let ptr = PeerDriveMedia(type: 1, group: group, generation: nowMS, toOwner: true, id: mediaID,
                                  sent: nowMS, size: 5, contentKey: Data(repeating: 5, count: 32), fileID: "bad", senderName: "A")
@@ -3623,7 +3623,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in },
+            cloudBridge: { _, _, _, _, _ in },
             rosterSnapshot: { _ in nil },
             profilePayload: { nil }
         )
@@ -3686,7 +3686,7 @@ struct Pack3DeliveryAndMediaTests {
             nowMS: { nowMS },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in },
+            cloudBridge: { _, _, _, _, _ in },
             rosterSnapshot: { _ in rosterBody },
             profilePayload: { nil }
         )
@@ -3809,7 +3809,7 @@ struct Pack3DeliveryAndMediaTests {
             monotonicNow: { mono },
             inboxDirectory: h.inbox,
             loadInbox: {},
-            cloudBridge: { _, _, _, _ in },
+            cloudBridge: { _, _, _, _, _ in },
             rosterSnapshot: { _ in rosterBody },
             profilePayload: { nil }
         )

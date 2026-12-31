@@ -237,7 +237,7 @@ Enable the Google Drive API for the Google Cloud project that owns the Android O
 
 The **only** cloud code in [google/cloud/](cloud) is:
 1. Security rules (`firestore.rules`, `firestore.indexes.json`, `storage.rules`) enforcing anti-spoofing ownership, group membership ACLs, direct `invites/{token}` acceptance, and video-flush protection.
-2. Two [Firestore triggers](cloud/functions/src/index.ts) notify Android group members on message or video creation. The separate [paired notification endpoint](cloud/functions/src/peerPush.ts) accepts authenticated registration, revocation and encrypted notification requests from both platforms.
+2. Two [Firestore triggers](cloud/functions/src/index.ts) notify Android group members on message or video creation. The separate [paired notification endpoint](cloud/functions/src/peerPush.ts) accepts authenticated registration, revocation and encrypted notification requests from both platforms. The [room endpoint](cloud/functions/src/peerRoom.ts) lets the phones of a group find each other while the owner's phone is off ([protocol](docs/group-rooms.md)).
 3. Static Firebase Hosting serving `https://flashpaper.joeblau.com/.well-known/assetlinks.json` for verified Android App Links.
 
 ```text
@@ -250,7 +250,7 @@ google/cloud/
 │   └── .well-known/assetlinks.json   # Static Verified Android App Links manifest
 └── functions/
     ├── package.json                  # Firebase Functions (2nd Gen) + Admin SDK
-    └── src/index.ts                  # Exports group triggers and peerPush
+    └── src/index.ts                  # Exports group triggers, peerPush and peerRoom
 ```
 
 ### 1. Deploy Rules, Push Trigger Function & Static `assetlinks.json`
