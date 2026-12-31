@@ -68,6 +68,9 @@ internal fun clampUtf8(value: String, limit: Int): String {
 private fun defaultMonotonicClockMs(): Long =
     if (Build.VERSION.SDK_INT > 0) SystemClock.elapsedRealtime() else System.nanoTime() / 1_000_000L
 
+/** Members who are not the owner never address each other as one. */
+private val PhoneMembership.leadsToOwner: Boolean get() = !owned && !coMember
+
 /**
  * Shared wire format with iOS `PhoneMedia.swift` (`FPD0`).
  * Announces the sender's verified Google Drive reader email and optional display name
@@ -148,7 +151,7 @@ internal data class PeerDriveMedia(
         row.group.equals(group, ignoreCase = true) &&
             row.generation == generation &&
             row.state == MEMBER &&
-            (row.owned == toOwner) == inbound
+            if (row.coMember) !toOwner else (row.owned == toOwner) == inbound
 
     fun forwardingTargets(sender: PhoneMembership, members: List<PhoneMembership>): List<PhoneMembership> {
         if (!sender.owned || !matches(sender, true)) return emptyList()
@@ -356,7 +359,7 @@ internal data class PeerDriveAck(
         row.group.equals(group, ignoreCase = true) &&
             row.generation == generation &&
             row.state == MEMBER &&
-            (row.owned == toOwner) == inbound
+            if (row.coMember) !toOwner else (row.owned == toOwner) == inbound
 
     fun encode(): ByteArray {
         require(generation in 1L..PhoneMembership.MAX_GENERATION)
@@ -787,6 +790,8 @@ internal data class StoredOutboundPointer(
     val contentKeyB64: String,
     val senderName: String = "",
     val createdAtMs: Long,
+    /** For [ROOM_PEER]: everybody this flash was sent to while the room could not be read. */
+    val known: Set<String> = emptySet(),
 ) {
     fun toPointer(): PeerDriveMedia? = runCatching {
         PeerDriveMedia(
@@ -804,6 +809,9 @@ internal data class StoredOutboundPointer(
     }.getOrNull()
 
     companion object {
+        /** Stands for members who may have joined before a flash was sent without a look at the room. */
+        const val ROOM_PEER = "room"
+
         fun from(fileId: String, peer: String, pointer: PeerDriveMedia, createdAtMs: Long) = StoredOutboundPointer(
             fileId = fileId,
             peer = peer,
@@ -883,7 +891,7 @@ internal class PhoneMedia(
                 id = UUID.randomUUID(),
                 sent = clockMs(),
             )
-            runCatching { push.sendSilentControl(user, row.peer, ack.encode()) }
+            runCatching { push.sendSilentControl(user, row.peer, ack.encode(), row.group) }
         }
     }
 
@@ -1380,13 +1388,15 @@ internal class PhoneMedia(
         sender: String? = null,
         expectedUser: String? = null,
         allowActiveSubset: Boolean = false,
+        /** Sends to everybody who is in the group once the upload is done, not only to [targets]. */
+        wholeGroup: Boolean = false,
     ) = withContext(Dispatchers.IO) {
         val plainLength = file.length()
         require(file.isFile && plainLength in 1L..PeerDriveMedia.MAX_SIZE.toLong() && type in 1..4 && targets.isNotEmpty())
         val user = expectedUser ?: requireNotNull(uid())
         if (uid() != user) throw CloudSyncError.AccountUnavailable("Signed-in account changed during peer media send.")
         val transport = drive ?: throw CloudSyncError.PermissionDenied("Allow Google Drive access to share media.")
-        val initialMembers = push.memberships()
+        val initialMembers = push.deliveryMemberships()
         val validatedTargets = if (allowActiveSubset) {
             targets.filter { it.state == MEMBER && it in initialMembers }.also {
                 if (it.isEmpty()) return@withContext
@@ -1444,8 +1454,18 @@ internal class PhoneMedia(
                 }
                 throw CloudSyncError.AccountUnavailable("Signed-in account changed during peer media send.")
             }
-            val currentMembers = push.memberships()
-            val activeTargets = groupTargets.filter { it.state == MEMBER && it in currentMembers }
+            val roomOutcome = if (wholeGroup) push.rooms.freshen(user, groupId, groupTargets.first().owned) else null
+            val currentMembers = push.deliveryMemberships()
+            val activeTargets = if (wholeGroup) {
+                val canonicalGroup = membershipGroupId(groupId)
+                currentMembers.filter {
+                    it.state == MEMBER && membershipGroupId(it.group) == canonicalGroup &&
+                        (it.coMember || it.owned && groupTargets.first().owned || it in groupTargets)
+                }
+            } else {
+                groupTargets.filter { it.state == MEMBER && it in currentMembers }
+            }
+            val mayHaveMissedMembers = roomOutcome == GroupRooms.Outcome.FAILED
             if (activeTargets.isEmpty()) {
                 withContext(NonCancellable) {
                     recordTrackedUpload(
@@ -1470,7 +1490,8 @@ internal class PhoneMedia(
                 TrackedDriveUpload(
                     transferId = canonicalId,
                     fileId = fileId,
-                    pendingPeers = activeTargets.map { it.peer }.toSet(),
+                    pendingPeers = activeTargets.map { it.peer }.toSet() +
+                        if (mayHaveMissedMembers) setOf(StoredOutboundPointer.ROOM_PEER) else emptySet(),
                     createdAtMs = uploadNow,
                 ),
             )
@@ -1488,7 +1509,7 @@ internal class PhoneMedia(
                                     type = type,
                                     group = remaining.group,
                                     generation = remaining.generation,
-                                    toOwner = !remaining.owned,
+                                    toOwner = remaining.leadsToOwner,
                                     id = transferId,
                                     sent = sent,
                                     size = plainLength.toInt(),
@@ -1506,7 +1527,7 @@ internal class PhoneMedia(
                     }
                     throw CloudSyncError.AccountUnavailable("Signed-in account changed during peer media send.")
                 }
-                if (row !in push.memberships()) {
+                if (row !in push.deliveryMemberships()) {
                     permanentlyPrunedPeers += row.peer
                     continue
                 }
@@ -1514,7 +1535,7 @@ internal class PhoneMedia(
                     type = type,
                     group = row.group,
                     generation = row.generation,
-                    toOwner = !row.owned,
+                    toOwner = row.leadsToOwner,
                     id = transferId,
                     sent = sent,
                     size = plainLength.toInt(),
@@ -1534,7 +1555,7 @@ internal class PhoneMedia(
                                     type = type,
                                     group = remaining.group,
                                     generation = remaining.generation,
-                                    toOwner = !remaining.owned,
+                                    toOwner = remaining.leadsToOwner,
                                     id = transferId,
                                     sent = sent,
                                     size = plainLength.toInt(),
@@ -1572,6 +1593,22 @@ internal class PhoneMedia(
                 throw IOException("Couldn’t deliver this flash to any group member. Check your connection and try again.")
             }
 
+            if (mayHaveMissedMembers) {
+                val pointer = PeerDriveMedia(
+                    type = type,
+                    group = groupId,
+                    generation = groupTargets.first().generation,
+                    toOwner = groupTargets.first().leadsToOwner,
+                    id = transferId,
+                    sent = sent,
+                    size = plainLength.toInt(),
+                    contentKey = contentKey,
+                    fileId = fileId,
+                    senderName = cleanSender,
+                )
+                retryablePointers += StoredOutboundPointer.from(fileId, StoredOutboundPointer.ROOM_PEER, pointer, uploadNow)
+                    .copy(known = activeTargets.mapTo(HashSet()) { it.peer })
+            }
             if (retryablePointers.isNotEmpty()) {
                 enqueueOutboundPointers(user, retryablePointers)
             }
@@ -1613,7 +1650,7 @@ internal class PhoneMedia(
      */
     internal suspend fun handleAck(user: String, peer: String, ack: PeerDriveAck) = withContext(Dispatchers.IO) {
         if (user != uid()) return@withContext
-        val row = push.memberships().firstOrNull { it.peer == peer && ack.matches(it, inbound = true) }
+        val row = push.deliveryMemberships().firstOrNull { it.peer == peer && ack.matches(it, inbound = true) }
             ?: return@withContext
         if (ack.kind == PeerDriveAck.Kind.ROSTER_REQUEST) {
             if (!row.owned) return@withContext
@@ -1662,16 +1699,16 @@ internal class PhoneMedia(
         }
     }
 
-    internal suspend fun sendMediaAck(user: String, peer: String, pointer: PeerDriveMedia) {
+    private suspend fun sendMediaAck(user: String, sender: PhoneMembership, pointer: PeerDriveMedia) {
         val ack = PeerDriveAck(
             kind = PeerDriveAck.Kind.MEDIA,
             group = pointer.group,
             generation = pointer.generation,
-            toOwner = !pointer.toOwner,
+            toOwner = sender.leadsToOwner,
             id = pointer.id,
             sent = clockMs(),
         )
-        runCatching { push.sendSilentControl(user, peer, ack.encode()) }
+        runCatching { push.sendSilentControl(user, sender.peer, ack.encode(), pointer.group) }
     }
 
     /**
@@ -1720,8 +1757,12 @@ internal class PhoneMedia(
 
     private suspend fun retryPendingOutboundPointers(user: String, generation: Long) {
         val now = clockMs()
-        val pending = synchronized(queueLock) { loadOutboundPointersLocked(user) }
-        if (pending.isEmpty()) return
+        for (item in loadOutboundPointers(user)) {
+            coroutineContext.ensureActive()
+            if (syncGeneration.get() != generation || user != uid()) return
+            if (item.peer == StoredOutboundPointer.ROOM_PEER) addMissedMembers(user, item)
+        }
+        val pending = loadOutboundPointers(user).filter { it.peer != StoredOutboundPointer.ROOM_PEER }
         for (item in pending) {
             coroutineContext.ensureActive()
             if (syncGeneration.get() != generation || user != uid()) return
@@ -1737,7 +1778,7 @@ internal class PhoneMedia(
                 continue
             }
             val pointer = item.toPointer()
-            val isStillMember = pointer != null && push.memberships().any {
+            val isStillMember = pointer != null && push.deliveryMemberships().any {
                 it.peer == item.peer && pointer.matches(it, inbound = false)
             }
             if (pointer == null || !isStillMember) {
@@ -1761,6 +1802,39 @@ internal class PhoneMedia(
             }
         }
     }
+
+    /** Queues a flash for members it missed because the room could not be read when it was sent. */
+    private suspend fun addMissedMembers(user: String, item: StoredOutboundPointer) {
+        val isOwned = !item.toOwner
+        val pointer = item.toPointer()
+        if (pointer != null && push.rooms.freshen(user, item.group, isOwned) == GroupRooms.Outcome.FAILED) return
+        val missed = push.deliveryMemberships().filter {
+            pointer != null && it.state == MEMBER && membershipGroupId(it.group) == item.group && it.peer !in item.known &&
+                if (isOwned) it.owned else it.coMember
+        }
+        synchronized(queueLock) {
+            val uploads = loadTrackedUploadsLocked(user)
+            // Without the upload everybody has the flash already, or it is too old.
+            if (uploads.any { it.fileId == item.fileId && it.pendingPeers.isNotEmpty() }) {
+                saveTrackedUploadsLocked(
+                    user,
+                    uploads.map { if (it.fileId == item.fileId) it.copy(pendingPeers = it.pendingPeers + missed.map { row -> row.peer }) else it },
+                )
+                enqueueOutboundPointers(
+                    user,
+                    missed.map { row ->
+                        item.copy(peer = row.peer, generation = row.generation, toOwner = row.leadsToOwner, known = emptySet())
+                    },
+                )
+            }
+            removeOutboundPointer(user, item.fileId, item.peer)
+        }
+        prunePendingPeersFromUpload(user, item.fileId, setOf(item.peer))
+    }
+
+    /** True while a member's flash for the rest of an owned group is still waiting on this phone. */
+    fun isForwarding(user: String, group: String): Boolean =
+        loadPendingMedia(user).any { it.toOwner && membershipGroupId(it.group) == membershipGroupId(group) }
 
     private suspend fun prunePendingPeersFromUpload(user: String, fileId: String, peersToRemove: Set<String>) {
         if (peersToRemove.isEmpty()) return
@@ -1826,7 +1900,7 @@ internal class PhoneMedia(
             discardPendingMedia(user, item.route, canonicalId)
             return
         }
-        val members = push.memberships()
+        val members = push.deliveryMemberships()
         val sender = members.firstOrNull { it.peer == item.peer && pointer.matches(it, inbound = true) }
         if (sender == null) {
             discardPendingMedia(user, item.route, canonicalId)
@@ -1835,7 +1909,7 @@ internal class PhoneMedia(
         if (alreadyReceived(item.route, canonicalId)) {
             discardPendingMedia(user, item.route, canonicalId)
             if (shouldSendDuplicateAck(item.route, "media", canonicalId)) {
-                sendMediaAck(user, item.peer, pointer)
+                sendMediaAck(user, sender, pointer)
             }
             return
         }
@@ -1861,7 +1935,7 @@ internal class PhoneMedia(
             // Re-verify active account and sender membership post-download BEFORE inbox commit or forwarding (F081).
             coroutineContext.ensureActive()
             if (user != uid()) return
-            val postMembers = push.memberships()
+            val postMembers = push.deliveryMemberships()
             val postSender = postMembers.firstOrNull { it.peer == item.peer && pointer.matches(it, inbound = true) }
             if (postSender == null) {
                 discardPendingMedia(user, item.route, canonicalId)
@@ -1905,6 +1979,8 @@ internal class PhoneMedia(
             if (postSender.owned) {
                 coroutineContext.ensureActive()
                 if (user != uid()) return
+                // People who joined while this phone was off, and whether the sender reached them itself.
+                if (!mutableItem.forwardedToPeers) push.rooms.freshen(user, pointer.group, owned = true)
                 val currentMembers = push.memberships()
                 val currentSender = currentMembers.firstOrNull {
                     it.peer == item.peer && pointer.matches(it, inbound = true)
@@ -1914,6 +1990,7 @@ internal class PhoneMedia(
 
                 if (!mutableItem.forwardedToPeers) {
                     val others = pointer.forwardingTargets(currentSender, currentMembers)
+                        .filterNot { push.rooms.areConnected(user, it.group, currentSender.peer, it.peer) }
                     if (others.isNotEmpty()) {
                         // Fresh local UUID (F161) and fresh local clock (F176); never swallow errors or CancellationException (F022).
                         enqueueFile(
@@ -1945,7 +2022,7 @@ internal class PhoneMedia(
 
             recordReceipt(item.route, canonicalId)
             removePendingMedia(user, item.route, canonicalId)
-            sendMediaAck(user, item.peer, pointer)
+            sendMediaAck(user, postSender, pointer)
             backgroundWaiters.remove(key)?.complete(Unit)
         } catch (cancelled: CancellationException) {
             // Never swallow cancellation into a premature ACK; keep pendingMedia intact for retry (F022).
@@ -2042,7 +2119,7 @@ internal class PhoneMedia(
                 id = pointer.id,
                 sent = clockMs(),
             )
-            runCatching { push.sendSilentControl(user, item.peer, ack.encode()) }
+            runCatching { push.sendSilentControl(user, item.peer, ack.encode(), pointer.group) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: UnsupportedDeliveryFormatException) {
@@ -2207,7 +2284,7 @@ internal class PhoneMedia(
                 contentKey = key,
                 fileId = fileId,
             )
-            push.sendSilentControl(user, row.peer, pointer.encode())
+            push.sendSilentControl(user, row.peer, pointer.encode(), row.group)
             true
         } catch (cancelled: CancellationException) {
             if (uploadedFileId != null) {

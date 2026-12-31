@@ -1378,7 +1378,7 @@ internal fun PhoneLinkDialog(
                 result ?: if (title == null) {
                     "This link is invalid or expired. Ask for a new invitation."
                 } else {
-                    "Only join if you trust the sender. Keep both phones online to finish connecting."
+                    "Only join if you trust the sender."
                 },
             )
         },

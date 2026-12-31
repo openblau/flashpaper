@@ -1744,10 +1744,16 @@ class CloudMessageRepository(
                 emptySet()
             }
             val groupName = group.name.trim().ifEmpty { "Group" }
-            val phones = peerPush?.memberships().orEmpty().filter {
+            suspend fun phonesInGroup() = peerPush?.memberships().orEmpty().filter {
                 it.state == PhoneMembership.State.MEMBER &&
                     it.owned == group.isOwned && (if (it.owned) group.ownerUid == user.uid && group.id.equals(it.group, true)
                     else it.cameraId == group.id)
+            }
+            var phones = phonesInGroup()
+            if (phones.isEmpty() && group.isOwned) {
+                // Somebody may have used a link while this phone was off.
+                peerPush?.rooms?.freshen(user.uid, group.id, owned = true)
+                phones = phonesInGroup()
             }
             if (recipientUids.isEmpty() && phones.isEmpty()) {
                 throw CloudSyncError.NoRecipientsInGroup(groupName = groupName)
@@ -1784,6 +1790,7 @@ class CloudMessageRepository(
                         sent = clockMs(),
                         sender = enrichedMetadata.senderName,
                         expectedUser = user.uid,
+                        wholeGroup = true,
                     )
                     null
                 } catch (cancelled: CancellationException) {

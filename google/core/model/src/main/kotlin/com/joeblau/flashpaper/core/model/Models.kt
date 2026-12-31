@@ -31,6 +31,8 @@ data class PhoneMembership(
     val firstSeen: Long? = null,
     /** Latched once a pending row is seen expired, so a later backwards clock jump cannot revive it. */
     val lapsed: Boolean = false,
+    /** Another member of a group this phone joined. Read from the group's room and never stored or shown as a group. */
+    @kotlinx.serialization.Transient val coMember: Boolean = false,
 ) {
     enum class State { INVITED, JOINING, MEMBER, CLOSED }
 
@@ -75,11 +77,13 @@ data class PhoneMembership(
      */
     override fun equals(other: Any?): Boolean = other is PhoneMembership &&
         group == other.group && title == other.title && peer == other.peer && owned == other.owned &&
-        generation == other.generation && state == other.state && viaLink == other.viaLink
+        generation == other.generation && state == other.state && viaLink == other.viaLink && coMember == other.coMember
 
-    override fun hashCode(): Int = listOf(group, title, peer, owned, generation, state, viaLink).hashCode()
+    override fun hashCode(): Int = listOf(group, title, peer, owned, generation, state, viaLink, coMember).hashCode()
 
     companion object {
+        /** Packets between two members who are not the owner carry this generation. */
+        const val CO_MEMBER_GENERATION = 1L
         const val PENDING_WINDOW_MS = 86_400_000L
 
         /** Strict upper bound so `generation + PENDING_WINDOW_MS` and `generation + 1` never overflow Long (F204). */
