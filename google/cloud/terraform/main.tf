@@ -110,6 +110,26 @@ resource "google_firestore_field" "push_route_limits_expiry" {
   ttl_config {}
 }
 
+resource "google_firestore_field" "peer_rooms_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "peerRooms"
+  field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
+  ttl_config {}
+}
+
+resource "google_firestore_field" "peer_room_invites_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "peerRoomInvites"
+  field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
+  ttl_config {}
+}
+
 resource "google_firestore_field" "video_envelopes_expiry" {
   project    = var.project_id
   database   = google_firestore_database.default.name

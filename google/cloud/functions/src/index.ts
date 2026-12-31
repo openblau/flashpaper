@@ -775,3 +775,4 @@ export const onGroupDeleted = onDocumentDeleted({ ...groupCleanupTrigger, docume
 });
 
 export { peerPush } from "./peerPush.js";
+export { peerRoom } from "./peerRoom.js";

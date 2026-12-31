@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { isAllowedAppCheckId, peerPush } from '../dist/peerPush.js';
+import { peerRoom } from '../dist/peerRoom.js';
 
 test('peerPush derives its runtime identity from the deployment environment and project', () => {
   const account = peerPush.__endpoint.serviceAccountEmail;
@@ -9,6 +10,11 @@ test('peerPush derives its runtime identity from the deployment environment and 
   assert.match(expression, /FLASHPAPER_ENVIRONMENT/);
   assert.match(expression, /PROJECT_ID/);
   assert.doesNotMatch(expression, /flashpaper-prod-push@flashpaper-app/);
+});
+
+test('peerRoom runs with the same least-privilege identity as peerPush', () => {
+  assert.equal(peerRoom.__endpoint.serviceAccountEmail.toCEL(), peerPush.__endpoint.serviceAccountEmail.toCEL());
+  assert.deepEqual(peerRoom.__endpoint.region, ['us-central1']);
 });
 
 test('App Check IDs use production defaults and accept explicit project overrides', t => {
@@ -29,14 +35,15 @@ test('App Check IDs use production defaults and accept explicit project override
 
 test('every short-lived peer routing collection is cleaned up by a Firestore TTL policy on both deploy paths', async () => {
   const read = path => readFile(new URL(path, import.meta.url), 'utf8');
-  const [source, terraform, indexes] = await Promise.all([
+  const [push, room, terraform, indexes] = await Promise.all([
     read('../src/peerPush.ts'),
+    read('../src/peerRoom.ts'),
     read('../../terraform/main.tf'),
     read('../../firestore.indexes.json').then(JSON.parse),
   ]);
-  // Every collection the endpoint writes holds only records stamped with `expiresAt`.
-  const collections = [...new Set([...source.matchAll(/collection\("([A-Za-z]+)"\)/g)].map(match => match[1]))].sort();
-  assert.deepEqual(collections, ['pushLimits', 'pushRouteLimits', 'pushRoutes']);
+  // Every collection the two endpoints write holds only records stamped with `expiresAt`.
+  const collections = [...new Set([...(push + room).matchAll(/collection\("([A-Za-z]+)"\)/g)].map(match => match[1]))].sort();
+  assert.deepEqual(collections, ['peerRoomInvites', 'peerRooms', 'pushLimits', 'pushRouteLimits', 'pushRoutes']);
   for (const collection of collections) {
     const resource = [...terraform.matchAll(/^resource "google_firestore_field" "[a-z_]+" \{\n([\s\S]*?)^\}$/gm)]
       .map(match => match[1])

@@ -29,7 +29,7 @@ export function isAllowedAppCheckId(appId: string): boolean {
   }
 }
 
-async function authenticate(appCheck: string | undefined, authorization: string | undefined) {
+export async function authenticate(appCheck: string | undefined, authorization: string | undefined) {
   try {
     if (appCheck && !authorization) {
       const verified = await getAppCheck().verifyToken(appCheck);

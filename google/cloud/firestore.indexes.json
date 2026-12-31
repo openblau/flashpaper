@@ -84,6 +84,18 @@
       "indexes": []
     },
     {
+      "collectionGroup": "peerRooms",
+      "fieldPath": "expiresAt",
+      "ttl": true,
+      "indexes": []
+    },
+    {
+      "collectionGroup": "peerRoomInvites",
+      "fieldPath": "expiresAt",
+      "ttl": true,
+      "indexes": []
+    },
+    {
       "collectionGroup": "videoEnvelopes",
       "fieldPath": "expiresAt",
       "ttl": true,
